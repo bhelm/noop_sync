@@ -1,0 +1,31 @@
+services:
+  noop_sync:
+    build:
+      context: .
+    restart: unless-stopped
+    mem_limit: ${NOOP_SYNC_MEMORY_LIMIT:-128m}
+    pids_limit: ${NOOP_SYNC_PIDS_LIMIT:-32}
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    ports:
+      - "${NOOP_SYNC_PUBLISH_ADDRESS:-127.0.0.1}:${NOOP_SYNC_PUBLISH_PORT:-8080}:8080"
+    environment:
+      NOOP_SYNC_HOST: 0.0.0.0
+      NOOP_SYNC_PORT: 8080
+      NOOP_SYNC_DB: /data/noop_sync.sqlite3
+      NOOP_SYNC_PREFIX: ${NOOP_SYNC_PREFIX:-/noop-sync}
+      NOOP_SYNC_TOKEN_FILE: /run/secrets/noop_sync_token
+    volumes:
+      - noop_sync_data:/data
+      - type: bind
+        source: ${NOOP_SYNC_SECRET_PATH:-./secrets/noop_sync_token}
+        target: /run/secrets/noop_sync_token
+        read_only: true
+
+volumes:
+  noop_sync_data:

@@ -1,0 +1,463 @@
+import json
+import http.client
+import sqlite3
+import tempfile
+import threading
+import os
+import stat
+import socket
+import time
+import unittest
+import uuid
+from pathlib import Path
+
+from noop_sync import BoundedThreadingHTTPServer, Handler, MAX_BODY, Receiver, ReceiverError
+
+
+SOURCE = "11111111-1111-4111-8111-111111111111"
+DEVICE = "my-whoop"
+TOKEN = "t" * 32
+
+
+def uid(n: int) -> str:
+    return str(uuid.UUID(int=n, version=4))
+
+
+def encode(header, records=()):
+    lines = [header, *records]
+    return b"".join(
+        json.dumps(line, separators=(",", ":"), sort_keys=True).encode() + b"\n"
+        for line in lines
+    )
+
+
+def append_body(batch_id=None, bpm=61):
+    batch_id = batch_id or uid(1)
+    return encode(
+        {
+            "type": "batch",
+            "protocolVersion": "1.0",
+            "batchId": batch_id,
+            "sourceId": SOURCE,
+            "deviceId": DEVICE,
+            "stream": "hrSample",
+            "delivery": "append",
+            "recordCount": 1,
+            "startCursor": None,
+            "endCursor": {"rowId": 1, "keySha256": "a" * 64},
+        },
+        [{"type": "record", "key": {"ts": 100}, "data": {"bpm": bpm}}],
+    )
+
+
+def replacement_body(replacement_id, batch_id, part, parts, records,
+                     start="2026-08-05", end="2026-08-19"):
+    return encode(
+        {
+            "type": "batch",
+            "protocolVersion": "1.0",
+            "batchId": batch_id,
+            "sourceId": SOURCE,
+            "deviceId": DEVICE,
+            "stream": "journal",
+            "delivery": "replace_window",
+            "recordCount": len(records),
+            "startCursor": None,
+            "endCursor": None,
+            "window": {
+                "replacementId": replacement_id,
+                "selector": "day",
+                "startInclusive": start,
+                "endExclusive": end,
+                "part": part,
+                "parts": parts,
+            },
+        },
+        records,
+    )
+
+
+def stream_body(stream, delivery, key, data, batch_id, window=None, source=SOURCE):
+    header = {
+        "type": "batch", "protocolVersion": "1.0", "batchId": batch_id,
+        "sourceId": source, "deviceId": DEVICE, "stream": stream,
+        "delivery": delivery, "recordCount": 1,
+        "startCursor": None,
+        "endCursor": {"rowId": 1, "keySha256": "b" * 64} if delivery == "append" else None,
+    }
+    if window is not None:
+        header["window"] = window
+    return encode(header, [{"type": "record", "key": key, "data": data}])
+
+
+class ReceiverTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = str(Path(self.tmp.name) / "receiver.sqlite3")
+        self.receiver = Receiver(self.db, TOKEN)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def post(self, body, auth="Bearer " + TOKEN):
+        return self.receiver.handle_post("/noop-sync", auth, "application/x-ndjson", body)
+
+    def rows(self):
+        with sqlite3.connect(self.db) as db:
+            return db.execute(
+                "SELECT stream, key_json, data_json FROM records ORDER BY stream, key_json"
+            ).fetchall()
+
+    def test_auth_is_required_before_body_parsing(self):
+        with self.assertRaises(ReceiverError) as caught:
+            self.post(b"not-json\n", auth=None)
+        self.assertEqual(401, caught.exception.status)
+
+    def test_append_upsert_exact_ack_and_byte_idempotency(self):
+        body = append_body()
+        first = self.post(body)
+        second = self.post(body)
+        self.assertEqual(first, second)
+        self.assertEqual("accepted", first["status"])
+        self.assertEqual(1, first["acceptedRows"])
+        self.assertEqual(1, len(self.rows()))
+
+    def test_conflicting_batch_id_is_409_and_does_not_modify_data(self):
+        batch_id = uid(4)
+        self.post(append_body(batch_id, bpm=61))
+        with self.assertRaises(ReceiverError) as caught:
+            self.post(append_body(batch_id, bpm=99))
+        self.assertEqual(409, caught.exception.status)
+        self.assertIn('"bpm":61', self.rows()[0][2])
+
+    def test_malformed_framing_registry_and_bounds_are_rejected(self):
+        cases = [
+            append_body()[:-1],
+            b"\xef\xbb\xbf" + append_body(),
+            append_body().replace(b'"bpm":61', b'"bpm":"61"'),
+            append_body().replace(b'"stream":"hrSample"', b'"stream":"unknown"'),
+            append_body().replace(b'"bpm":61', b'"bpm":61,"extra":1'),
+            append_body().replace(b'"bpm":61', b'"other":61'),
+            append_body().replace(b'"bpm":61', b'"bpm":61').replace(b'\n', b'\xff', 1),
+            b"x" * (1_048_576 + 1),
+        ]
+        for body in cases:
+            with self.subTest(prefix=body[:20]):
+                with self.assertRaises(ReceiverError):
+                    self.post(body)
+
+    def test_multipart_replacement_is_staged_then_atomically_applied(self):
+        replacement = uid(10)
+        one = [{"type": "record", "key": {"day": "2026-08-10", "question": "coffee"},
+                "data": {"answeredYes": True, "notes": None, "numericValue": None}}]
+        two = [{"type": "record", "key": {"day": "2026-08-11", "question": "alcohol"},
+                "data": {"answeredYes": False, "notes": "none", "numericValue": None}}]
+        self.post(replacement_body(replacement, uid(11), 1, 2, one))
+        self.assertEqual([], self.rows())
+        self.post(replacement_body(replacement, uid(12), 2, 2, two))
+        self.assertEqual(2, len(self.rows()))
+
+        # A later authoritative empty window deletes both rows only when its sole part applies.
+        self.post(replacement_body(uid(13), uid(14), 1, 1, []))
+        self.assertEqual([], self.rows())
+
+    def test_duplicate_key_across_multipart_set_conflicts_without_partial_apply(self):
+        replacement = uid(20)
+        row = {"type": "record", "key": {"day": "2026-08-10", "question": "coffee"},
+               "data": {"answeredYes": True, "notes": None, "numericValue": None}}
+        self.post(replacement_body(replacement, uid(21), 1, 2, [row]))
+        with self.assertRaises(ReceiverError) as caught:
+            self.post(replacement_body(replacement, uid(22), 2, 2, [row]))
+        self.assertEqual(409, caught.exception.status)
+        self.assertEqual([], self.rows())
+
+    def test_all_twelve_registry_streams_accept_their_exact_schema(self):
+        append = {
+            "hrSample": ({"ts": 1}, {"bpm": 60}),
+            "rrInterval": ({"ts": 2, "rrMs": 900, "seq": 0}, {"ord": None, "srcChannel": 1, "tsSuspect": 0}),
+            "event": ({"ts": 3, "kind": "tap"}, {"payloadJSON": "{}"}),
+            "battery": ({"ts": 4}, {"soc": 0.5, "mv": 3900, "charging": False}),
+            "spo2Sample": ({"ts": 5}, {"red": 10, "ir": 11}),
+            "skinTempSample": ({"ts": 6}, {"raw": 12, "aux1Raw": None, "aux2Raw": None}),
+            "respSample": ({"ts": 7}, {"raw": 13}),
+            "gravitySample": ({"ts": 8}, {"x": 0.1, "y": 0.2, "z": 0.3, "dynAccel": None}),
+        }
+        mutable = {
+            "dailyMetric": (
+                {"day": "2026-08-10"},
+                {"totalSleepMin": None, "efficiency": None, "deepMin": None, "remMin": None,
+                 "lightMin": None, "disturbances": None, "restingHr": None, "avgHrv": None,
+                 "recovery": None, "strain": None, "exerciseCount": None, "spo2Pct": None,
+                 "skinTempDevC": None, "respRateBpm": None, "steps": None, "activeKcalEst": None,
+                 "spo2Red": None, "spo2Ir": None}, "day"),
+            "sleepSession": (
+                {"startTs": 100},
+                {"endTs": 200, "efficiency": None, "restingHr": None, "avgHrv": None,
+                 "stagesJSON": None, "userEdited": False, "startTsAdjusted": None,
+                 "motionJSON": None, "sleepStateJSON": None, "stagingSparse": None}, "startTs"),
+            "workout": (
+                {"startTs": 100, "sport": "run"},
+                {"endTs": 200, "source": "local", "durationS": None, "energyKcal": None,
+                 "avgHr": None, "maxHr": None, "strain": None, "distanceM": None,
+                 "zonesJSON": None, "notes": None, "routePolyline": None, "steps": None}, "startTs"),
+            "journal": (
+                {"day": "2026-08-10", "question": "coffee"},
+                {"answeredYes": True, "notes": None, "numericValue": None}, "day"),
+        }
+        serial = 100
+        for stream, (key, data) in append.items():
+            self.post(stream_body(stream, "append", key, data, uid(serial)))
+            serial += 1
+        for stream, (key, data, selector) in mutable.items():
+            bounds = ("2026-08-05", "2026-08-19") if selector == "day" else (0, 1000)
+            window = {"replacementId": uid(serial), "selector": selector,
+                      "startInclusive": bounds[0], "endExclusive": bounds[1], "part": 1, "parts": 1}
+            serial += 1
+            self.post(stream_body(stream, "replace_window", key, data, uid(serial), window))
+            serial += 1
+        self.assertEqual(12, len(self.rows()))
+
+    def test_replacement_rejects_out_of_window_unsorted_and_conflicting_metadata(self):
+        replacement = uid(300)
+        later = {"type": "record", "key": {"day": "2026-08-11", "question": "z"},
+                 "data": {"answeredYes": True, "notes": None, "numericValue": None}}
+        earlier = {"type": "record", "key": {"day": "2026-08-10", "question": "a"},
+                   "data": {"answeredYes": True, "notes": None, "numericValue": None}}
+        with self.assertRaises(ReceiverError):
+            self.post(replacement_body(replacement, uid(301), 1, 1, [later, earlier]))
+        outside = dict(earlier, key={"day": "2020-01-01", "question": "a"})
+        with self.assertRaises(ReceiverError):
+            self.post(replacement_body(uid(302), uid(303), 1, 1, [outside]))
+        self.post(replacement_body(replacement, uid(304), 1, 2, [earlier]))
+        conflicting = json.loads(replacement_body(replacement, uid(305), 2, 2, [later]).splitlines()[0])
+        conflicting["window"]["endExclusive"] = "2026-08-18"
+        with self.assertRaises(ReceiverError) as caught:
+            self.post(encode(conflicting, [later]))
+        self.assertEqual(409, caught.exception.status)
+
+        # Each part is internally sorted, but the complete part sequence is not.
+        cross = uid(306)
+        self.post(replacement_body(cross, uid(307), 1, 2, [later]))
+        with self.assertRaises(ReceiverError) as caught:
+            self.post(replacement_body(cross, uid(308), 2, 2, [earlier]))
+        self.assertEqual(409, caught.exception.status)
+        self.assertEqual([], self.rows())
+
+    def test_replace_window_is_isolated_by_source(self):
+        other = "22222222-2222-4222-8222-222222222222"
+        record = {"type": "record", "key": {"day": "2026-08-10", "question": "coffee"},
+                  "data": {"answeredYes": True, "notes": None, "numericValue": None}}
+        first = replacement_body(uid(400), uid(401), 1, 1, [record])
+        self.post(first)
+        other_body = first.replace(SOURCE.encode(), other.encode()).replace(uid(400).encode(), uid(402).encode()).replace(uid(401).encode(), uid(403).encode())
+        self.post(other_body)
+        self.post(replacement_body(uid(404), uid(405), 1, 1, []))
+        with sqlite3.connect(self.db) as db:
+            counts = db.execute("SELECT source_id,count(*) FROM records GROUP BY source_id").fetchall()
+        self.assertEqual([(other, 1)], counts)
+
+    def test_new_replacement_generation_fences_late_parts_from_older_set(self):
+        old_id, new_id = uid(500), uid(501)
+        old_one = {"type": "record", "key": {"day": "2026-08-10", "question": "a"},
+                   "data": {"answeredYes": True, "notes": "old-a", "numericValue": None}}
+        old_two = {"type": "record", "key": {"day": "2026-08-11", "question": "b"},
+                   "data": {"answeredYes": True, "notes": "old-b", "numericValue": None}}
+        new = {"type": "record", "key": {"day": "2026-08-10", "question": "a"},
+               "data": {"answeredYes": False, "notes": "new", "numericValue": None}}
+        self.post(replacement_body(old_id, uid(502), 1, 2, [old_one]))
+        self.post(replacement_body(new_id, uid(503), 1, 1, [new]))
+        with self.assertRaises(ReceiverError) as caught:
+            self.post(replacement_body(old_id, uid(504), 2, 2, [old_two]))
+        self.assertEqual(409, caught.exception.status)
+        rows = self.rows()
+        self.assertEqual(1, len(rows))
+        self.assertIn('"notes":"new"', rows[0][2])
+
+    def test_shifted_new_window_fences_late_part_from_older_generation(self):
+        old_id, new_id = uid(520), uid(521)
+        old_one = {"type": "record", "key": {"day": "2026-08-10", "question": "a"},
+                   "data": {"answeredYes": True, "notes": "old-a", "numericValue": None}}
+        old_two = {"type": "record", "key": {"day": "2026-08-11", "question": "b"},
+                   "data": {"answeredYes": True, "notes": "old-b", "numericValue": None}}
+        new = {"type": "record", "key": {"day": "2026-08-10", "question": "a"},
+               "data": {"answeredYes": False, "notes": "shifted-new", "numericValue": None}}
+        self.post(replacement_body(old_id, uid(522), 1, 2, [old_one]))
+        self.post(replacement_body(new_id, uid(523), 1, 1, [new], "2026-08-06", "2026-08-20"))
+        with self.assertRaises(ReceiverError) as caught:
+            self.post(replacement_body(old_id, uid(524), 2, 2, [old_two]))
+        self.assertEqual(409, caught.exception.status)
+        rows = self.rows()
+        self.assertEqual(1, len(rows))
+        self.assertIn('"notes":"shifted-new"', rows[0][2])
+
+    def test_first_observed_part_may_be_part_two_then_part_one_applies(self):
+        replacement = uid(505)
+        first_key = {"type": "record", "key": {"day": "2026-08-10", "question": "a"},
+                     "data": {"answeredYes": True, "notes": "one", "numericValue": None}}
+        second_key = {"type": "record", "key": {"day": "2026-08-11", "question": "b"},
+                      "data": {"answeredYes": False, "notes": "two", "numericValue": None}}
+        self.post(replacement_body(replacement, uid(506), 2, 2, [second_key]))
+        self.assertEqual([], self.rows())
+        self.post(replacement_body(replacement, uid(507), 1, 2, [first_key]))
+        self.assertEqual(2, len(self.rows()))
+
+    def test_existing_shared_database_parent_is_not_chmoded_but_files_are_private(self):
+        private = Path(self.tmp.name) / "private"
+        private.mkdir(mode=0o777)
+        os.chmod(private, 0o777)
+        previous = os.umask(0)
+        try:
+            receiver = Receiver(str(private / "data.sqlite3"), TOKEN)
+            db = receiver._connect()
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("INSERT INTO batches VALUES (?,?,?,?,?)", (SOURCE, DEVICE, uid(510), "a", "{}"))
+            modes = {name: stat.S_IMODE(os.stat(private / name).st_mode)
+                     for name in ("data.sqlite3", "data.sqlite3-wal", "data.sqlite3-shm")}
+            db.rollback()
+            db.close()
+        finally:
+            os.umask(previous)
+        self.assertEqual(0o777, stat.S_IMODE(os.stat(private).st_mode))
+        self.assertEqual({"data.sqlite3": 0o600, "data.sqlite3-wal": 0o600, "data.sqlite3-shm": 0o600}, modes)
+
+    def test_new_dedicated_database_parent_is_created_private(self):
+        dedicated = Path(self.tmp.name) / "new-parent"
+        Receiver(str(dedicated / "data.sqlite3"), TOKEN)
+        self.assertEqual(0o700, stat.S_IMODE(os.stat(dedicated).st_mode))
+
+    def test_token_minimum_is_32_characters(self):
+        with self.assertRaises(ValueError):
+            Receiver(str(Path(self.tmp.name) / "short.sqlite3"), "x" * 31)
+        Receiver(str(Path(self.tmp.name) / "enough.sqlite3"), "x" * 32)
+
+
+class HttpHandlerTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        receiver = Receiver(str(Path(self.tmp.name) / "http.sqlite3"), TOKEN)
+        self.server = BoundedThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.receiver = receiver
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+        self.tmp.cleanup()
+
+    def request(self, method, path, body=None, headers=None):
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=2)
+        connection.request(method, path, body=body, headers=headers or {})
+        response = connection.getresponse()
+        payload = response.read()
+        connection.close()
+        return response.status, response.getheader("Content-Type"), payload
+
+    def test_health_has_only_operational_metadata_and_paths_methods_are_exact(self):
+        status, content_type, payload = self.request("GET", "/noop-sync/health")
+        self.assertEqual(200, status)
+        self.assertEqual("application/json", content_type)
+        self.assertNotIn(b"record", payload)
+        self.assertEqual(404, self.request("GET", "/noop-sync/health?full=1")[0])
+        self.assertEqual(404, self.request("POST", "/noop-sync?x=1", b"", {"Authorization": "Bearer " + TOKEN})[0])
+        self.assertEqual(405, self.request("PUT", "/noop-sync", b"")[0])
+
+    def test_http_enforces_content_length_encoding_type_and_app_body_cap(self):
+        headers = {"Authorization": "Bearer " + TOKEN, "Content-Type": "application/x-ndjson"}
+        self.assertEqual(415, self.request("POST", "/noop-sync", b"x", {**headers, "Content-Encoding": "gzip"})[0])
+        self.assertEqual(415, self.request("POST", "/noop-sync", b"x", {"Authorization": "Bearer " + TOKEN, "Content-Type": "application/json"})[0])
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=2)
+        connection.putrequest("POST", "/noop-sync")
+        connection.putheader("Authorization", "Bearer " + TOKEN)
+        connection.putheader("Content-Type", "application/x-ndjson")
+        connection.putheader("Content-Length", str(MAX_BODY + 1))
+        connection.endheaders()
+        response = connection.getresponse()
+        response.read()
+        self.assertEqual(413, response.status)
+        connection.close()
+
+    def test_wrong_bearer_is_rejected_before_announced_body_is_read(self):
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=0.5)
+        connection.putrequest("POST", "/noop-sync")
+        connection.putheader("Authorization", "Bearer " + "w" * 32)
+        connection.putheader("Content-Type", "application/x-ndjson")
+        connection.putheader("Content-Length", "1000")
+        connection.endheaders()  # Deliberately send no body.
+        started = time.monotonic()
+        try:
+            response = connection.getresponse()
+            response.read()
+            self.assertEqual(403, response.status)
+            self.assertLess(time.monotonic() - started, 0.5)
+        finally:
+            connection.close()
+
+    def test_duplicate_security_headers_and_short_read_are_rejected(self):
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=1)
+        connection.putrequest("POST", "/noop-sync")
+        connection.putheader("Authorization", "Bearer " + TOKEN)
+        connection.putheader("Authorization", "Bearer " + TOKEN)
+        connection.putheader("Content-Type", "application/x-ndjson")
+        connection.putheader("Content-Length", "0")
+        connection.endheaders()
+        response = connection.getresponse(); response.read()
+        self.assertEqual(400, response.status)
+        connection.close()
+
+        body = append_body()
+        sock = socket.create_connection(("127.0.0.1", self.server.server_port), timeout=1)
+        request = (f"POST /noop-sync HTTP/1.0\r\nAuthorization: Bearer {TOKEN}\r\n"
+                   f"Content-Type: application/x-ndjson\r\nContent-Length: {len(body)+20}\r\n\r\n").encode() + body
+        sock.sendall(request)
+        sock.shutdown(socket.SHUT_WR)
+        reply = sock.recv(4096)
+        sock.close()
+        self.assertIn(b" 400 ", reply.split(b"\r\n", 1)[0])
+
+    def test_server_has_exactly_two_workers_and_socket_timeout(self):
+        self.assertEqual(2, self.server.max_workers)
+        self.assertLessEqual(self.server.request_timeout, 5)
+
+    def test_wall_clock_deadline_releases_both_slots_from_bytewise_slowloris(self):
+        class FastDeadlineHandler(Handler):
+            request_deadline = 0.25
+
+        server = BoundedThreadingHTTPServer(("127.0.0.1", 0), FastDeadlineHandler)
+        server.receiver = Receiver(str(Path(self.tmp.name) / "deadline.sqlite3"), TOKEN)
+        server.request_timeout = 1
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        sockets = [socket.create_connection(("127.0.0.1", server.server_port), timeout=1) for _ in range(2)]
+        stop = threading.Event()
+
+        def drip(sock):
+            payload = b"GET /noop-sync/health HTTP/1.1\r\nHost: localhost\r\n"
+            try:
+                for byte in payload:
+                    if stop.wait(0.04):
+                        return
+                    sock.send(bytes([byte]))
+            except OSError:
+                return
+
+        drips = [threading.Thread(target=drip, args=(sock,), daemon=True) for sock in sockets]
+        for drip_thread in drips:
+            drip_thread.start()
+        try:
+            time.sleep(0.45)
+            connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=0.5)
+            connection.request("GET", "/noop-sync/health")
+            response = connection.getresponse(); response.read()
+            self.assertEqual(200, response.status)
+            connection.close()
+        finally:
+            stop.set()
+            for sock in sockets:
+                sock.close()
+            server.shutdown(); server.server_close(); thread.join(timeout=1)
+
+
+if __name__ == "__main__":
+    unittest.main()

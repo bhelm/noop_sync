@@ -1,0 +1,699 @@
+#!/usr/bin/env python3
+"""Minimal NOOP push protocol 1.0 receiver (stdlib HTTP + SQLite)."""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import hmac
+import json
+import math
+import os
+import re
+import socket
+import sqlite3
+import sys
+import threading
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+
+MAX_BODY = 1_048_576
+MAX_RECORDS = 500
+MAX_REPLACEMENT_RECORDS = 1_000
+MAX_REPLACEMENT_BYTES = 2 * 1_048_576
+MAX_PARTS = 1_000
+UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+SHA_RE = re.compile(r"^[0-9a-f]{64}$")
+PREFIX_RE = re.compile(r"^/[A-Za-z0-9._~/-]+$")
+
+
+def _spec(keys, data, selector=None):
+    return {"keys": keys, "data": data, "selector": selector}
+
+
+I = "int"
+N = "number"
+S = "string"
+B = "bool"
+NI = "int?"
+NN = "number?"
+NS = "string?"
+NB = "bool?"
+
+REGISTRY = {
+    "hrSample": _spec({"ts": I}, {"bpm": I}),
+    "rrInterval": _spec({"ts": I, "rrMs": I, "seq": I}, {"ord": NI, "srcChannel": NI, "tsSuspect": NI}),
+    "event": _spec({"ts": I, "kind": S}, {"payloadJSON": S}),
+    "battery": _spec({"ts": I}, {"soc": NN, "mv": NI, "charging": NB}),
+    "spo2Sample": _spec({"ts": I}, {"red": I, "ir": I}),
+    "skinTempSample": _spec({"ts": I}, {"raw": I, "aux1Raw": NI, "aux2Raw": NI}),
+    "respSample": _spec({"ts": I}, {"raw": I}),
+    "gravitySample": _spec({"ts": I}, {"x": N, "y": N, "z": N, "dynAccel": NN}),
+    "dailyMetric": _spec(
+        {"day": "day"},
+        {"totalSleepMin": NN, "efficiency": NN, "deepMin": NN, "remMin": NN,
+         "lightMin": NN, "disturbances": NI, "restingHr": NI, "avgHrv": NN,
+         "recovery": NN, "strain": NN, "exerciseCount": NI, "spo2Pct": NN,
+         "skinTempDevC": NN, "respRateBpm": NN, "steps": NI, "activeKcalEst": NN,
+         "spo2Red": NI, "spo2Ir": NI},
+        "day",
+    ),
+    "sleepSession": _spec(
+        {"startTs": I},
+        {"endTs": I, "efficiency": NN, "restingHr": NI, "avgHrv": NN,
+         "stagesJSON": NS, "userEdited": B, "startTsAdjusted": NI,
+         "motionJSON": NS, "sleepStateJSON": NS, "stagingSparse": NB},
+        "startTs",
+    ),
+    "workout": _spec(
+        {"startTs": I, "sport": S},
+        {"endTs": I, "source": S, "durationS": NN, "energyKcal": NN,
+         "avgHr": NI, "maxHr": NI, "strain": NN, "distanceM": NN,
+         "zonesJSON": NS, "notes": NS, "routePolyline": NS, "steps": NI},
+        "startTs",
+    ),
+    "journal": _spec(
+        {"day": "day", "question": S},
+        {"answeredYes": B, "notes": NS, "numericValue": NN},
+        "day",
+    ),
+}
+
+
+class ReceiverError(Exception):
+    def __init__(self, status: int, code: str):
+        super().__init__(code)
+        self.status = status
+        self.code = code
+
+
+def fail(status: int, code: str):
+    raise ReceiverError(status, code)
+
+
+def canonical(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+
+
+def parse_json(raw: bytes) -> Any:
+    def object_no_duplicates(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                fail(400, "duplicate_json_member")
+            obj[key] = value
+        return obj
+
+    try:
+        return json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=object_no_duplicates,
+            parse_constant=lambda _: fail(400, "non_finite_number"),
+        )
+    except ReceiverError:
+        raise
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        fail(400, "malformed_json")
+
+
+def valid_uuid(value: Any) -> bool:
+    if not isinstance(value, str) or not UUID_RE.fullmatch(value):
+        return False
+    try:
+        return str(uuid.UUID(value)) == value
+    except ValueError:
+        return False
+
+
+def valid_day(value: Any) -> bool:
+    if not isinstance(value, str) or len(value) != 10:
+        return False
+    try:
+        return dt.date.fromisoformat(value).isoformat() == value
+    except ValueError:
+        return False
+
+
+def valid_typed(value: Any, kind: str) -> bool:
+    nullable = kind.endswith("?")
+    base = kind[:-1] if nullable else kind
+    if value is None:
+        return nullable
+    if base == "int":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if base == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    if base == "string":
+        return isinstance(value, str)
+    if base == "bool":
+        return isinstance(value, bool)
+    if base == "day":
+        return valid_day(value)
+    return False
+
+
+def validate_cursor(value: Any, nullable: bool) -> None:
+    if value is None and nullable:
+        return
+    if not isinstance(value, dict) or set(value) != {"rowId", "keySha256"}:
+        fail(422, "invalid_cursor")
+    if not valid_typed(value["rowId"], I) or value["rowId"] <= 0:
+        fail(422, "invalid_cursor")
+    if not isinstance(value["keySha256"], str) or not SHA_RE.fullmatch(value["keySha256"]):
+        fail(422, "invalid_cursor")
+
+
+def parse_batch(body: bytes) -> dict[str, Any]:
+    if len(body) > MAX_BODY:
+        fail(413, "body_too_large")
+    if not body or body.startswith(b"\xef\xbb\xbf") or not body.endswith(b"\n") or b"\r" in body:
+        fail(400, "invalid_ndjson_framing")
+    raw_lines = body[:-1].split(b"\n")
+    if any(not line for line in raw_lines) or len(raw_lines) > MAX_RECORDS + 1:
+        fail(400, "invalid_ndjson_framing")
+    values = [parse_json(line) for line in raw_lines]
+    if not values or not isinstance(values[0], dict):
+        fail(400, "invalid_header")
+    header = values[0]
+    required = {"type", "protocolVersion", "batchId", "sourceId", "deviceId", "stream",
+                "delivery", "recordCount", "startCursor", "endCursor"}
+    if not required.issubset(header) or header.get("type") != "batch":
+        fail(400, "invalid_header")
+    if header["protocolVersion"] != "1.0":
+        fail(422, "unsupported_protocol")
+    if not valid_uuid(header["batchId"]) or not valid_uuid(header["sourceId"]):
+        fail(422, "invalid_identifier")
+    if not isinstance(header["deviceId"], str) or not header["deviceId"] or len(header["deviceId"]) > 512:
+        fail(422, "invalid_device")
+    stream = header["stream"]
+    spec = REGISTRY.get(stream)
+    if spec is None:
+        fail(422, "unsupported_stream")
+    expected_delivery = "replace_window" if spec["selector"] else "append"
+    if header["delivery"] != expected_delivery:
+        fail(422, "invalid_delivery")
+    count = header["recordCount"]
+    if not valid_typed(count, I) or count < 0 or count > MAX_RECORDS or len(values) != count + 1:
+        fail(400, "record_count_mismatch")
+    records = values[1:]
+    seen = set()
+    for record in records:
+        if not isinstance(record, dict) or record.get("type") != "record":
+            fail(422, "invalid_record")
+        key, data = record.get("key"), record.get("data")
+        if not isinstance(key, dict) or not isinstance(data, dict):
+            fail(422, "invalid_record")
+        if set(key) != set(spec["keys"]) or set(data) != set(spec["data"]):
+            fail(422, "registry_mismatch")
+        if any(not valid_typed(key[name], kind) for name, kind in spec["keys"].items()):
+            fail(422, "invalid_key_type")
+        if any(not valid_typed(data[name], kind) for name, kind in spec["data"].items()):
+            fail(422, "invalid_data_type")
+        key_json = canonical(key)
+        if key_json in seen:
+            fail(409, "duplicate_key")
+        seen.add(key_json)
+    if expected_delivery == "append":
+        if count == 0 or "window" in header:
+            fail(422, "invalid_append")
+        validate_cursor(header["startCursor"], nullable=True)
+        validate_cursor(header["endCursor"], nullable=False)
+        if header["startCursor"] is not None and header["startCursor"]["rowId"] >= header["endCursor"]["rowId"]:
+            fail(422, "invalid_cursor_order")
+    else:
+        if header["startCursor"] is not None or header["endCursor"] is not None:
+            fail(422, "invalid_replacement_cursor")
+        window = header.get("window")
+        validate_window(window, spec["selector"])
+        order = [key_order(stream, record["key"]) for record in records]
+        if order != sorted(order):
+            fail(422, "replacement_not_sorted")
+        selector_field = spec["selector"]
+        if any(not (window["startInclusive"] <= record["key"][selector_field] < window["endExclusive"])
+               for record in records):
+            fail(422, "record_outside_window")
+    return {"header": header, "records": records}
+
+
+def validate_window(window: Any, expected_selector: str) -> None:
+    fields = {"replacementId", "selector", "startInclusive", "endExclusive", "part", "parts"}
+    if not isinstance(window, dict) or not fields.issubset(window):
+        fail(422, "invalid_window")
+    if not valid_uuid(window["replacementId"]) or window["selector"] != expected_selector:
+        fail(422, "invalid_window")
+    part, parts = window["part"], window["parts"]
+    if not valid_typed(part, I) or not valid_typed(parts, I) or not (1 <= part <= parts <= MAX_PARTS):
+        fail(422, "invalid_window")
+    if expected_selector == "day":
+        if not valid_day(window["startInclusive"]) or not valid_day(window["endExclusive"]):
+            fail(422, "invalid_window")
+    else:
+        if not valid_typed(window["startInclusive"], I) or not valid_typed(window["endExclusive"], I):
+            fail(422, "invalid_window")
+    if window["startInclusive"] >= window["endExclusive"]:
+        fail(422, "invalid_window")
+
+
+def key_order(stream: str, key: dict[str, Any]):
+    return tuple(value.encode("utf-8") if isinstance(value, str) else value
+                 for value in (key[name] for name in REGISTRY[stream]["keys"]))
+
+
+class Receiver:
+    def __init__(self, db_path: str, token: str, prefix: str = "/noop-sync"):
+        if len(token) < 32:
+            raise ValueError("bearer token must contain at least 32 characters")
+        prefix = "/" + prefix.strip("/")
+        if prefix == "/" or not PREFIX_RE.fullmatch(prefix) or "//" in prefix:
+            raise ValueError("prefix must be a non-root URL path without query or fragment")
+        if len(token) > 8192 or "\r" in token or "\n" in token or "\x00" in token:
+            raise ValueError("bearer token contains invalid characters")
+        self.db_path = db_path
+        self.token = token
+        self.prefix = prefix
+        self._initialize()
+
+    def _connect(self):
+        self._secure_database_parent()
+        db = sqlite3.connect(self.db_path, timeout=10)
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("PRAGMA busy_timeout=10000")
+        # Touch the schema so WAL/SHM are opened before permissions are tightened.
+        db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+        self._secure_database_files()
+        return db
+
+    def _secure_database_parent(self):
+        if self.db_path == ":memory:":
+            return
+        parent = Path(self.db_path).expanduser().resolve().parent
+        try:
+            parent.mkdir(parents=True, mode=0o700, exist_ok=False)
+            os.chmod(parent, 0o700)
+        except FileExistsError:
+            # Existing parents may intentionally be shared (for example /tmp or a managed
+            # volume mount). Never mutate their permissions; only files owned by us are private.
+            pass
+        path = Path(self.db_path)
+        if not path.exists():
+            try:
+                descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+                os.close(descriptor)
+            except FileExistsError:
+                pass
+        if path.exists():
+            os.chmod(path, 0o600)
+
+    def _secure_database_files(self):
+        if self.db_path == ":memory:":
+            return
+        for suffix in ("", "-wal", "-shm"):
+            path = Path(self.db_path + suffix)
+            if path.exists():
+                os.chmod(path, 0o600)
+
+    def _initialize(self):
+        with self._connect() as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS records (
+                    source_id TEXT NOT NULL, device_id TEXT NOT NULL, stream TEXT NOT NULL,
+                    key_json TEXT NOT NULL, data_json TEXT NOT NULL,
+                    selector_day TEXT, selector_ts INTEGER,
+                    PRIMARY KEY (source_id, device_id, stream, key_json)
+                );
+                CREATE INDEX IF NOT EXISTS records_window_day
+                    ON records(source_id, device_id, stream, selector_day);
+                CREATE INDEX IF NOT EXISTS records_window_ts
+                    ON records(source_id, device_id, stream, selector_ts);
+                CREATE TABLE IF NOT EXISTS batches (
+                    source_id TEXT NOT NULL, device_id TEXT NOT NULL, batch_id TEXT NOT NULL,
+                    body_sha256 TEXT NOT NULL, ack_json TEXT NOT NULL,
+                    PRIMARY KEY (source_id, device_id, batch_id)
+                );
+                CREATE TABLE IF NOT EXISTS replacement_sets (
+                    source_id TEXT NOT NULL, device_id TEXT NOT NULL, stream TEXT NOT NULL,
+                    replacement_id TEXT NOT NULL, metadata_json TEXT NOT NULL, parts INTEGER NOT NULL,
+                    window_json TEXT NOT NULL, applied INTEGER NOT NULL DEFAULT 0,
+                    superseded INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (source_id, device_id, stream, replacement_id)
+                );
+                CREATE TABLE IF NOT EXISTS replacement_windows (
+                    source_id TEXT NOT NULL, device_id TEXT NOT NULL, stream TEXT NOT NULL,
+                    window_json TEXT NOT NULL, current_replacement_id TEXT NOT NULL,
+                    PRIMARY KEY (source_id, device_id, stream, window_json)
+                );
+                CREATE TABLE IF NOT EXISTS replacement_parts (
+                    source_id TEXT NOT NULL, device_id TEXT NOT NULL, stream TEXT NOT NULL,
+                    replacement_id TEXT NOT NULL, part INTEGER NOT NULL, batch_id TEXT NOT NULL,
+                    body_sha256 TEXT NOT NULL, records_json TEXT NOT NULL,
+                    PRIMARY KEY (source_id, device_id, stream, replacement_id, part),
+                    UNIQUE (source_id, device_id, batch_id),
+                    FOREIGN KEY (source_id, device_id, stream, replacement_id)
+                      REFERENCES replacement_sets(source_id, device_id, stream, replacement_id)
+                );
+            """)
+
+    def authenticate(self, authorization: str | None) -> None:
+        if authorization is None:
+            fail(401, "authorization_required")
+        expected = "Bearer " + self.token
+        if not hmac.compare_digest(authorization, expected):
+            fail(403, "authorization_failed")
+
+    def handle_post(self, path: str, authorization: str | None, content_type: str | None, body: bytes):
+        if path != self.prefix:
+            fail(404, "not_found")
+        self.authenticate(authorization)
+        if content_type is None or content_type.split(";", 1)[0].strip().lower() != "application/x-ndjson":
+            fail(415, "unsupported_media_type")
+        parsed = parse_batch(body)
+        header = parsed["header"]
+        digest = hashlib.sha256(body).hexdigest()
+        db = self._connect()
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            existing = db.execute(
+                "SELECT body_sha256, ack_json FROM batches WHERE source_id=? AND device_id=? AND batch_id=?",
+                (header["sourceId"], header["deviceId"], header["batchId"]),
+            ).fetchone()
+            if existing:
+                if existing[0] != digest:
+                    fail(409, "batch_id_conflict")
+                ack = json.loads(existing[1])
+                db.commit()
+                return ack
+            ack = self._ack(header)
+            if header["delivery"] == "append":
+                self._apply_append(db, header, parsed["records"])
+            else:
+                self._stage_replacement(db, header, parsed["records"], digest)
+            db.execute(
+                "INSERT INTO batches VALUES (?,?,?,?,?)",
+                (header["sourceId"], header["deviceId"], header["batchId"], digest, canonical(ack)),
+            )
+            db.commit()
+            self._secure_database_files()
+            return ack
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    @staticmethod
+    def _ack(header):
+        return {
+            "protocolVersion": header["protocolVersion"],
+            "batchId": header["batchId"],
+            "stream": header["stream"],
+            "deviceId": header["deviceId"],
+            "endCursor": header["endCursor"],
+            "acceptedRows": header["recordCount"],
+            "status": "accepted",
+        }
+
+    @staticmethod
+    def _selector(stream, key):
+        selector = REGISTRY[stream]["selector"]
+        if selector == "day":
+            return key["day"], None
+        if selector == "startTs":
+            return None, key["startTs"]
+        return None, None
+
+    def _upsert(self, db, header, record):
+        day, timestamp = self._selector(header["stream"], record["key"])
+        db.execute("""
+            INSERT INTO records(source_id,device_id,stream,key_json,data_json,selector_day,selector_ts)
+            VALUES(?,?,?,?,?,?,?)
+            ON CONFLICT(source_id,device_id,stream,key_json) DO UPDATE SET
+              data_json=excluded.data_json, selector_day=excluded.selector_day, selector_ts=excluded.selector_ts
+        """, (header["sourceId"], header["deviceId"], header["stream"],
+              canonical(record["key"]), canonical(record["data"]), day, timestamp))
+
+    def _apply_append(self, db, header, records):
+        for record in records:
+            self._upsert(db, header, record)
+
+    def _stage_replacement(self, db, header, records, digest):
+        w = header["window"]
+        metadata = canonical({k: w[k] for k in ("selector", "startInclusive", "endExclusive", "parts")})
+        window_identity = canonical({k: w[k] for k in ("selector", "startInclusive", "endExclusive")})
+        scope = (header["sourceId"], header["deviceId"], header["stream"], w["replacementId"])
+        found = db.execute(
+            "SELECT metadata_json,parts,applied,superseded,window_json FROM replacement_sets WHERE source_id=? AND device_id=? AND stream=? AND replacement_id=?",
+            scope,
+        ).fetchone()
+        if found and (found[0] != metadata or found[1] != w["parts"]):
+            fail(409, "replacement_id_conflict")
+        window_scope = (header["sourceId"], header["deviceId"], header["stream"], window_identity)
+        current = db.execute(
+            "SELECT current_replacement_id FROM replacement_windows WHERE source_id=? AND device_id=? AND stream=? AND window_json=?",
+            window_scope,
+        ).fetchone()
+        if found and (found[3] or not current or current[0] != w["replacementId"]):
+            fail(409, "replacement_superseded")
+        if not found:
+            db.execute(
+                "UPDATE replacement_sets SET superseded=1 WHERE source_id=? AND device_id=? AND stream=? AND applied=0",
+                (header["sourceId"], header["deviceId"], header["stream"]),
+            )
+            db.execute("""
+                INSERT INTO replacement_windows VALUES (?,?,?,?,?)
+                ON CONFLICT(source_id,device_id,stream,window_json) DO UPDATE SET
+                  current_replacement_id=excluded.current_replacement_id
+            """, (*window_scope, w["replacementId"]))
+            db.execute("INSERT INTO replacement_sets VALUES (?,?,?,?,?,?,?,0,0)",
+                       (*scope, metadata, w["parts"], window_identity))
+        part_found = db.execute(
+            "SELECT batch_id,body_sha256 FROM replacement_parts WHERE source_id=? AND device_id=? AND stream=? AND replacement_id=? AND part=?",
+            (*scope, w["part"]),
+        ).fetchone()
+        if part_found:
+            if part_found != (header["batchId"], digest):
+                fail(409, "replacement_part_conflict")
+            return
+        records_json = canonical(records)
+        db.execute("INSERT INTO replacement_parts VALUES (?,?,?,?,?,?,?,?)",
+                   (*scope, w["part"], header["batchId"], digest, records_json))
+        staged = db.execute(
+            "SELECT part,records_json FROM replacement_parts WHERE source_id=? AND device_id=? AND stream=? AND replacement_id=? ORDER BY part",
+            scope,
+        ).fetchall()
+        total_records = sum(len(json.loads(row[1])) for row in staged)
+        total_bytes = sum(len(row[1].encode()) for row in staged)
+        if total_records > MAX_REPLACEMENT_RECORDS or total_bytes > MAX_REPLACEMENT_BYTES:
+            fail(413, "replacement_too_large")
+        if len(staged) != w["parts"]:
+            return
+        if [row[0] for row in staged] != list(range(1, w["parts"] + 1)):
+            fail(409, "replacement_parts_incomplete")
+        all_records = [record for _, encoded in staged for record in json.loads(encoded)]
+        keys = [canonical(record["key"]) for record in all_records]
+        if len(keys) != len(set(keys)):
+            fail(409, "duplicate_replacement_key")
+        order = [key_order(header["stream"], record["key"]) for record in all_records]
+        if order != sorted(order):
+            fail(409, "replacement_parts_out_of_order")
+        for record in all_records:
+            self._upsert(db, header, record)
+        self._delete_absent(db, header, w, keys)
+        db.execute(
+            "UPDATE replacement_sets SET applied=1 WHERE source_id=? AND device_id=? AND stream=? AND replacement_id=?",
+            scope,
+        )
+
+    @staticmethod
+    def _delete_absent(db, header, window, keys):
+        column = "selector_day" if window["selector"] == "day" else "selector_ts"
+        params = [header["sourceId"], header["deviceId"], header["stream"],
+                  window["startInclusive"], window["endExclusive"]]
+        sql = f"DELETE FROM records WHERE source_id=? AND device_id=? AND stream=? AND {column}>=? AND {column}<?"
+        if keys:
+            sql += " AND key_json NOT IN (" + ",".join("?" for _ in keys) + ")"
+            params.extend(keys)
+        db.execute(sql, params)
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "noop-sync/1.0"
+    request_deadline = 10.0
+
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(self.server.request_timeout)
+
+    def handle_one_request(self):
+        deadline = threading.Timer(self.request_deadline, self._expire_request)
+        deadline.daemon = True
+        deadline.start()
+        try:
+            super().handle_one_request()
+        finally:
+            deadline.cancel()
+
+    def _expire_request(self):
+        try:
+            self.connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def do_GET(self):
+        receiver = self.server.receiver
+        if self.path != receiver.prefix + "/health":
+            return self._error(404, "not_found")
+        self._json(200, {"status": "ok", "protocolVersion": "1.0"})
+
+    def do_POST(self):
+        receiver = self.server.receiver
+        try:
+            if self.path != receiver.prefix:
+                fail(404, "not_found")
+            authorization = self._one_header("Authorization", required=True)
+            raw_length = self._one_header("Content-Length", required=True)
+            content_type = self._one_header("Content-Type", required=True)
+            transfer_encoding = self.headers.get_all("Transfer-Encoding", [])
+            content_encoding = self.headers.get_all("Content-Encoding", [])
+            if len(transfer_encoding) > 1 or len(content_encoding) > 1:
+                fail(400, "duplicate_security_header")
+            if transfer_encoding:
+                fail(400, "transfer_encoding_not_supported")
+            if content_encoding and content_encoding[0].strip().lower() != "identity":
+                fail(415, "content_encoding_not_supported")
+            if content_type.split(";", 1)[0].strip().lower() != "application/x-ndjson":
+                fail(415, "unsupported_media_type")
+            try:
+                length = int(raw_length)
+            except ValueError:
+                fail(400, "invalid_content_length")
+            if length < 0 or length > MAX_BODY:
+                fail(413, "body_too_large")
+            receiver.authenticate(authorization)
+            body = self.rfile.read(length)
+            if len(body) != length:
+                fail(400, "short_request_body")
+            ack = receiver.handle_post(
+                self.path,
+                authorization,
+                content_type,
+                body,
+            )
+            self._json(200, ack)
+        except ReceiverError as exc:
+            self._error(exc.status, exc.code)
+        except (TimeoutError, socket.timeout):
+            self._error(408, "request_timeout")
+        except Exception:
+            self._error(500, "internal_error")
+
+    def _one_header(self, name, required=False):
+        values = self.headers.get_all(name, [])
+        if len(values) > 1:
+            fail(400, "duplicate_security_header")
+        if not values:
+            if required:
+                fail(411 if name == "Content-Length" else 400, "required_header_missing")
+            return None
+        return values[0]
+
+    def do_PUT(self):
+        self._error(405, "method_not_allowed")
+
+    do_PATCH = do_PUT
+    do_DELETE = do_PUT
+
+    def _error(self, status, code):
+        self._json(status, {"error": code})
+
+    def _json(self, status, value):
+        body = canonical(value).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def log_message(self, fmt, *args):
+        # Suppress BaseHTTPRequestHandler's raw request-line logger: it includes query strings.
+        pass
+
+    def log_request(self, code="-", size="-"):
+        safe_path = urlsplit(getattr(self, "path", "<invalid>")).path
+        sys.stderr.write(f'noop-sync: "{self.command} {safe_path}" {code} {size}\n')
+
+
+class BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    """Thread-per-request server with a hard two-request concurrency ceiling."""
+    daemon_threads = True
+    max_workers = 2
+    request_timeout = 3
+
+    def __init__(self, *args, **kwargs):
+        self._worker_slots = threading.BoundedSemaphore(self.max_workers)
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address):
+        self._worker_slots.acquire()
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._worker_slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._worker_slots.release()
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="NOOP push protocol 1.0 receiver")
+    parser.add_argument("--host", default=os.environ.get("NOOP_SYNC_HOST", "127.0.0.1"))
+    parser.add_argument("--port", type=int, default=int(os.environ.get("NOOP_SYNC_PORT", "8080")))
+    parser.add_argument("--db", default=os.environ.get("NOOP_SYNC_DB", "data/noop_sync.sqlite3"))
+    parser.add_argument("--prefix", default=os.environ.get("NOOP_SYNC_PREFIX", "/noop-sync"))
+    args = parser.parse_args(argv)
+    token = load_token()
+    if not token:
+        parser.error("NOOP_SYNC_TOKEN or NOOP_SYNC_TOKEN_FILE must be set")
+    receiver = Receiver(args.db, token, args.prefix)
+    server = BoundedThreadingHTTPServer((args.host, args.port), Handler)
+    server.receiver = receiver
+    print(f"noop-sync listening on {args.host}:{args.port}{receiver.prefix}", file=sys.stderr)
+    server.serve_forever()
+
+
+def load_token() -> str | None:
+    direct = os.environ.get("NOOP_SYNC_TOKEN")
+    token_file = os.environ.get("NOOP_SYNC_TOKEN_FILE")
+    if direct and token_file:
+        raise SystemExit("set only one of NOOP_SYNC_TOKEN and NOOP_SYNC_TOKEN_FILE")
+    if not token_file:
+        return direct
+    try:
+        with open(token_file, "rb") as handle:
+            raw = handle.read(8194)
+    except OSError as exc:
+        raise SystemExit("could not read NOOP_SYNC_TOKEN_FILE") from exc
+    if len(raw) > 8193:
+        raise SystemExit("NOOP_SYNC_TOKEN_FILE is too large")
+    try:
+        return raw.decode("utf-8").rstrip("\r\n")
+    except UnicodeDecodeError as exc:
+        raise SystemExit("NOOP_SYNC_TOKEN_FILE must be UTF-8") from exc
+
+
+if __name__ == "__main__":
+    main()
