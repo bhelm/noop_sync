@@ -379,6 +379,14 @@ class HttpHandlerTest(unittest.TestCase):
         connection.close()
 
     def test_wrong_bearer_is_rejected_before_announced_body_is_read(self):
+        missing_status, _, _ = self.request(
+            "POST",
+            "/noop-sync",
+            b"not-json\n",
+            {"Content-Type": "application/x-ndjson"},
+        )
+        self.assertEqual(401, missing_status)
+
         connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=0.5)
         connection.putrequest("POST", "/noop-sync")
         connection.putheader("Authorization", "Bearer " + "w" * 32)

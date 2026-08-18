@@ -598,6 +598,8 @@ class Handler(BaseHTTPRequestHandler):
             fail(400, "duplicate_security_header")
         if not values:
             if required:
+                if name == "Authorization":
+                    fail(401, "authorization_required")
                 fail(411 if name == "Content-Length" else 400, "required_header_missing")
             return None
         return values[0]
