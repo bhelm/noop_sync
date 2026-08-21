@@ -1,5 +1,6 @@
 import json
 import http.client
+import gzip
 import sqlite3
 import tempfile
 import threading
@@ -11,7 +12,16 @@ import unittest
 import uuid
 from pathlib import Path
 
-from noop_sync import BoundedThreadingHTTPServer, Handler, MAX_BODY, Receiver, ReceiverError
+from noop_sync import (
+    BoundedThreadingHTTPServer,
+    Handler,
+    MAX_BODY_BYTES,
+    MAX_RECORDS,
+    MAX_WIRE_BODY_BYTES,
+    Receiver,
+    ReceiverError,
+    parse_supported_streams,
+)
 
 
 SOURCE = "11111111-1111-4111-8111-111111111111"
@@ -146,6 +156,20 @@ class ReceiverTest(unittest.TestCase):
                 with self.assertRaises(ReceiverError):
                     self.post(body)
 
+    def test_record_limit_is_five_thousand(self):
+        self.assertEqual(5_000, MAX_RECORDS)
+
+    def test_configured_stream_allowlist_rejects_every_other_v1_stream(self):
+        receiver = Receiver(self.db, TOKEN, supported_streams={"hrSample", "dailyMetric"})
+        receiver.handle_post("/noop-sync", "Bearer " + TOKEN, "application/x-ndjson", append_body())
+        unsupported = append_body(uid(991)).replace(b'"stream":"hrSample"', b'"stream":"battery"')
+        with self.assertRaises(ReceiverError) as caught:
+            receiver.handle_post(
+                "/noop-sync", "Bearer " + TOKEN, "application/x-ndjson", unsupported
+            )
+        self.assertEqual(422, caught.exception.status)
+        self.assertEqual("unsupported_stream", caught.exception.code)
+
     def test_multipart_replacement_is_staged_then_atomically_applied(self):
         replacement = uid(10)
         one = [{"type": "record", "key": {"day": "2026-08-10", "question": "coffee"},
@@ -160,6 +184,21 @@ class ReceiverTest(unittest.TestCase):
         # A later authoritative empty window deletes both rows only when its sole part applies.
         self.post(replacement_body(uid(13), uid(14), 1, 1, []))
         self.assertEqual([], self.rows())
+
+    def test_one_day_replacement_changes_only_that_day(self):
+        day_ten = {"type": "record", "key": {"day": "2026-08-10", "question": "coffee"},
+                   "data": {"answeredYes": True, "notes": "ten", "numericValue": None}}
+        day_eleven = {"type": "record", "key": {"day": "2026-08-11", "question": "coffee"},
+                      "data": {"answeredYes": True, "notes": "eleven", "numericValue": None}}
+        self.post(replacement_body(uid(15), uid(16), 1, 1, [day_ten, day_eleven]))
+
+        self.post(replacement_body(
+            uid(17), uid(18), 1, 1, [], start="2026-08-10", end="2026-08-11"
+        ))
+
+        rows = self.rows()
+        self.assertEqual(1, len(rows))
+        self.assertIn('"day":"2026-08-11"', rows[0][1])
 
     def test_duplicate_key_across_multipart_set_conflicts_without_partial_apply(self):
         replacement = uid(20)
@@ -330,6 +369,16 @@ class ReceiverTest(unittest.TestCase):
             Receiver(str(Path(self.tmp.name) / "short.sqlite3"), "x" * 31)
         Receiver(str(Path(self.tmp.name) / "enough.sqlite3"), "x" * 32)
 
+    def test_stream_configuration_is_exact_and_empty_is_valid(self):
+        self.assertEqual(frozenset({"hrSample", "journal"}), parse_supported_streams("hrSample,journal"))
+        self.assertEqual(frozenset(), parse_supported_streams(""))
+        with self.assertRaises(ValueError):
+            parse_supported_streams("hrSample,hrSample")
+        with self.assertRaises(ValueError):
+            parse_supported_streams("hrSample,")
+        with self.assertRaises(ValueError):
+            parse_supported_streams("hrSample,futureTable")
+
 
 class HttpHandlerTest(unittest.TestCase):
     def setUp(self):
@@ -363,20 +412,92 @@ class HttpHandlerTest(unittest.TestCase):
         self.assertEqual(404, self.request("POST", "/noop-sync?x=1", b"", {"Authorization": "Bearer " + TOKEN})[0])
         self.assertEqual(405, self.request("PUT", "/noop-sync", b"")[0])
 
+    def test_authenticated_capabilities_are_exact_bounded_and_never_expand_registry(self):
+        self.server.receiver.supported_streams = frozenset({"dailyMetric", "hrSample"})
+        missing = self.request("GET", "/noop-sync")
+        wrong = self.request("GET", "/noop-sync", headers={"Authorization": "Bearer " + "w" * 32})
+        status, content_type, payload = self.request(
+            "GET", "/noop-sync", headers={"Authorization": "Bearer " + TOKEN}
+        )
+
+        self.assertEqual(401, missing[0])
+        self.assertEqual(403, wrong[0])
+        self.assertEqual(200, status)
+        self.assertEqual("application/json", content_type)
+        self.assertLessEqual(len(payload), 16 * 1024)
+        self.assertEqual(
+            {
+                "type": "capabilities",
+                "protocolVersion": "1.0",
+                "streams": ["hrSample", "dailyMetric"],
+            },
+            json.loads(payload),
+        )
+        self.assertEqual(404, self.request(
+            "GET", "/noop-sync?capabilities=1", headers={"Authorization": "Bearer " + TOKEN}
+        )[0])
+
     def test_http_enforces_content_length_encoding_type_and_app_body_cap(self):
         headers = {"Authorization": "Bearer " + TOKEN, "Content-Type": "application/x-ndjson"}
-        self.assertEqual(415, self.request("POST", "/noop-sync", b"x", {**headers, "Content-Encoding": "gzip"})[0])
+        self.assertEqual(415, self.request("POST", "/noop-sync", b"x", {**headers, "Content-Encoding": "br"})[0])
         self.assertEqual(415, self.request("POST", "/noop-sync", b"x", {"Authorization": "Bearer " + TOKEN, "Content-Type": "application/json"})[0])
         connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=2)
         connection.putrequest("POST", "/noop-sync")
         connection.putheader("Authorization", "Bearer " + TOKEN)
         connection.putheader("Content-Type", "application/x-ndjson")
-        connection.putheader("Content-Length", str(MAX_BODY + 1))
+        connection.putheader("Content-Length", str(MAX_WIRE_BODY_BYTES + 1))
         connection.endheaders()
         response = connection.getresponse()
         response.read()
         self.assertEqual(413, response.status)
         connection.close()
+
+    def test_gzip_and_identity_share_decoded_byte_idempotency(self):
+        body = append_body()
+        headers = {"Authorization": "Bearer " + TOKEN, "Content-Type": "application/x-ndjson"}
+        first = self.request("POST", "/noop-sync", body, headers)
+        second = self.request(
+            "POST", "/noop-sync", gzip.compress(body), {**headers, "Content-Encoding": "gzip"}
+        )
+        self.assertEqual(200, first[0])
+        self.assertEqual(first[2], second[2])
+        with sqlite3.connect(self.server.receiver.db_path) as db:
+            self.assertEqual(1, db.execute("SELECT count(*) FROM batches").fetchone()[0])
+            self.assertEqual(1, db.execute("SELECT count(*) FROM records").fetchone()[0])
+
+    def test_gzip_rejects_bomb_truncation_trailing_bytes_and_concatenated_members_without_writes(self):
+        headers = {
+            "Authorization": "Bearer " + TOKEN,
+            "Content-Type": "application/x-ndjson",
+            "Content-Encoding": "gzip",
+        }
+        valid = gzip.compress(append_body())
+        cases = [
+            (gzip.compress(b"x" * (MAX_BODY_BYTES + 1)), 413),
+            (valid[:-4], 400),
+            (valid + b"trailing", 400),
+            (valid + gzip.compress(b"second member"), 400),
+        ]
+        for encoded, expected in cases:
+            with self.subTest(expected=expected, length=len(encoded)):
+                self.assertEqual(expected, self.request("POST", "/noop-sync", encoded, headers)[0])
+        with sqlite3.connect(self.server.receiver.db_path) as db:
+            self.assertEqual(0, db.execute("SELECT count(*) FROM batches").fetchone()[0])
+            self.assertEqual(0, db.execute("SELECT count(*) FROM records").fetchone()[0])
+
+    def test_identity_body_over_decoded_limit_is_rejected_without_writes(self):
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=2)
+        connection.putrequest("POST", "/noop-sync")
+        connection.putheader("Authorization", "Bearer " + TOKEN)
+        connection.putheader("Content-Type", "application/x-ndjson")
+        connection.putheader("Content-Length", str(MAX_BODY_BYTES + 1))
+        connection.endheaders()  # The limit is enforced before any body read.
+        response = connection.getresponse()
+        response.read()
+        self.assertEqual(413, response.status)
+        connection.close()
+        with sqlite3.connect(self.server.receiver.db_path) as db:
+            self.assertEqual(0, db.execute("SELECT count(*) FROM batches").fetchone()[0])
 
     def test_wrong_bearer_is_rejected_before_announced_body_is_read(self):
         missing_status, _, _ = self.request(

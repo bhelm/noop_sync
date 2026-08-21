@@ -9,11 +9,17 @@ Alpine base, runs as UID/GID 10001, and supports a read-only root filesystem wit
 
 ## API
 
+- `GET <prefix>` (default `/noop-sync`)
+  - requires the same bearer authorization as uploads
+  - returns the protocol version and the configured subset of the fixed v1 stream registry
+  - contains no records, identifiers, commands, URLs, or dynamic field names
 - `POST <prefix>` (default `/noop-sync`)
   - `Authorization: Bearer <token>`
   - `Content-Type: application/x-ndjson; charset=utf-8`
-  - maximum request body: 1,048,576 bytes
-  - maximum records per request: 500
+  - optional `Content-Encoding: gzip` (`identity` is the default)
+  - maximum decoded NDJSON body: 4,194,304 bytes
+  - maximum wire body: 4,259,840 bytes (4 MiB plus 64 KiB gzip overhead allowance)
+  - maximum records per request: 5,000
   - returns the exact protocol 1.0 acknowledgement metadata as JSON
 - `GET <prefix>/health`
   - unauthenticated liveness response containing only `status` and `protocolVersion`
@@ -21,14 +27,23 @@ Alpine base, runs as UID/GID 10001, and supports a read-only root filesystem wit
 
 Paths are exact: query strings, trailing path segments, and unsupported methods are rejected.
 
-The receiver implements the complete 1.0 registry (eight append streams and four mutable streams),
+By default the receiver implements the complete 1.0 registry (eight append streams and four mutable
+streams). `NOOP_SYNC_STREAMS` can narrow that registry; the capability response advertises the same
+allowlist and uploads for every other stream are rejected. The receiver
 scopes records by `(sourceId, deviceId, stream, key)`, and provides:
 
+Changing the allowlist affects future uploads only. Removing a stream does not delete rows already
+stored by the receiver; adding it again lets clients resume from their retained per-stream cursor.
+
 - append upserts;
-- raw-byte SHA-256 idempotency for `(sourceId, deviceId, batchId)`;
+- decoded-request-byte SHA-256 idempotency for `(sourceId, deviceId, batchId)`: the canonical NDJSON
+  bytes emitted by the client are hashed after content decoding, so byte-identical `identity` and
+  `gzip` deliveries are the same batch;
 - conflict rejection when a batch, part, or replacement ID is reused inconsistently;
 - generation fencing per exact source/device/stream/window, so late parts from a superseded replacement
   can never overwrite a newer completed snapshot (parts may still arrive in any order);
+- authoritative mutable subwindows down to a single day, allowing clients to omit unchanged days while
+  an empty changed-day replacement still propagates deletions;
 - durable multipart staging;
 - atomic `replace_window` apply with absence-means-delete only after every part is present;
 - strict UUID, cursor, type, finite-number, key, schema, ordering, window, UTF-8, and NDJSON checks.
@@ -76,7 +91,8 @@ docker run -d --name noop_sync \
 |---|---|---|
 | `NOOP_SYNC_HOST` | `127.0.0.1` (`0.0.0.0` in image) | Bind address |
 | `NOOP_SYNC_PORT` | `8080` | Listen port |
-| `NOOP_SYNC_PREFIX` | `/noop-sync` | Exact POST path and health prefix |
+| `NOOP_SYNC_PREFIX` | `/noop-sync` | Exact capability/POST path and health prefix |
+| `NOOP_SYNC_STREAMS` | all 12 v1 streams | Optional comma-separated subset advertised to clients and accepted for upload; an explicitly empty value supports no streams |
 | `NOOP_SYNC_DB` | `data/noop_sync.sqlite3` (`/data/noop_sync.sqlite3` in image) | SQLite path in a dedicated private directory |
 | `NOOP_SYNC_TOKEN_FILE` | unset | Preferred UTF-8 bearer-token secret file |
 | `NOOP_SYNC_TOKEN` | unset | Direct token, intended only for local development |
@@ -88,17 +104,24 @@ prefixes, newline-bearing tokens, or unreadable secret files. Tokens and bodies 
 ## Reverse proxy requirements
 
 TLS termination is intentionally outside this neutral reference implementation. Configure any proxy
-to preserve `Authorization` and `Content-Type`, disable response/request body logging, and enforce a
-request-body limit of **1,048,576 bytes or lower** before proxy buffering. The application independently
-enforces the same cap from `Content-Length`, rejects transfer/content encodings, and reads no oversized
-body. Apply normal connection/header timeouts at the proxy.
+to preserve `Authorization`, `Content-Type`, and `Content-Encoding`, disable response/request body
+logging, and enforce a wire request-body limit of **4,259,840 bytes** before proxy buffering. The
+application independently checks that cap from `Content-Length` before reading the body and limits the
+decoded NDJSON to **4,194,304 bytes**. If a proxy decompresses requests, it must remove
+`Content-Encoding` and provide the corrected `Content-Length`; transparent decompression that leaves
+either header stale is invalid. Apply normal connection/header timeouts at the proxy.
 
 Do not expose the plain-HTTP container port on a public interface. A proxy must not rewrite arbitrary
 paths into the configured prefix; exact-path rejection is part of the receiver boundary.
 
 The built-in server admits exactly two concurrent request workers and applies a three-second socket
 timeout. Authorization and singleton security-header validation complete before any request body is
-read; short bodies and duplicate security headers are rejected.
+read; short bodies and duplicate security headers are rejected. Capability discovery is also
+authenticated and returns only the fixed registry subset configured by the operator.
+
+Only `identity` and one complete RFC 1952 `gzip` member are accepted. Unknown encodings return `415`.
+Malformed or truncated gzip data, trailing bytes, and concatenated gzip members return `400`; decoded
+gzip bombs and requests over either hard size limit return `413`. None of these failures writes data.
 
 ## Local development and tests
 

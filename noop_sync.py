@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 import datetime as dt
 import hashlib
 import hmac
@@ -16,14 +17,16 @@ import sqlite3
 import sys
 import threading
 import uuid
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 
-MAX_BODY = 1_048_576
-MAX_RECORDS = 500
+MAX_BODY_BYTES = 4 * 1_048_576
+MAX_WIRE_BODY_BYTES = MAX_BODY_BYTES + 65_536
+MAX_RECORDS = 5_000
 MAX_REPLACEMENT_RECORDS = 1_000
 MAX_REPLACEMENT_BYTES = 2 * 1_048_576
 MAX_PARTS = 1_000
@@ -85,6 +88,23 @@ REGISTRY = {
 }
 
 
+def parse_supported_streams(raw: str | None) -> frozenset[str]:
+    """Parse an optional comma-separated v1 allowlist; omission means the full registry."""
+    if raw is None:
+        return frozenset(REGISTRY)
+    if raw == "":
+        return frozenset()
+    names = [item.strip() for item in raw.split(",")]
+    if any(not name for name in names):
+        raise ValueError("supported streams must not contain empty names")
+    if len(names) != len(set(names)):
+        raise ValueError("supported streams must not contain duplicates")
+    unknown = set(names) - set(REGISTRY)
+    if unknown:
+        raise ValueError("supported streams contain an unknown protocol 1.0 stream")
+    return frozenset(names)
+
+
 class ReceiverError(Exception):
     def __init__(self, status: int, code: str):
         super().__init__(code)
@@ -119,6 +139,30 @@ def parse_json(raw: bytes) -> Any:
         raise
     except (UnicodeDecodeError, json.JSONDecodeError):
         fail(400, "malformed_json")
+
+
+def decode_request_body(body: bytes, content_encoding: str) -> bytes:
+    """Return decoded request bytes while bounding output and rejecting gzip ambiguity."""
+    if len(body) > MAX_WIRE_BODY_BYTES:
+        fail(413, "body_too_large")
+    if content_encoding == "identity":
+        if len(body) > MAX_BODY_BYTES:
+            fail(413, "body_too_large")
+        return body
+    if content_encoding != "gzip":
+        fail(415, "content_encoding_not_supported")
+    try:
+        decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        decoded = decoder.decompress(body, MAX_BODY_BYTES + 1)
+    except zlib.error:
+        fail(400, "invalid_gzip")
+    if len(decoded) > MAX_BODY_BYTES or decoder.unconsumed_tail:
+        fail(413, "body_too_large")
+    # One complete RFC 1952 member is accepted. Missing trailers, arbitrary trailing
+    # bytes, and concatenated members are rejected so one wire request has one meaning.
+    if not decoder.eof or decoder.unused_data:
+        fail(400, "invalid_gzip")
+    return decoded
 
 
 def valid_uuid(value: Any) -> bool:
@@ -168,8 +212,8 @@ def validate_cursor(value: Any, nullable: bool) -> None:
         fail(422, "invalid_cursor")
 
 
-def parse_batch(body: bytes) -> dict[str, Any]:
-    if len(body) > MAX_BODY:
+def parse_batch(body: bytes, supported_streams=None) -> dict[str, Any]:
+    if len(body) > MAX_BODY_BYTES:
         fail(413, "body_too_large")
     if not body or body.startswith(b"\xef\xbb\xbf") or not body.endswith(b"\n") or b"\r" in body:
         fail(400, "invalid_ndjson_framing")
@@ -193,6 +237,8 @@ def parse_batch(body: bytes) -> dict[str, Any]:
     stream = header["stream"]
     spec = REGISTRY.get(stream)
     if spec is None:
+        fail(422, "unsupported_stream")
+    if supported_streams is not None and stream not in supported_streams:
         fail(422, "unsupported_stream")
     expected_delivery = "replace_window" if spec["selector"] else "append"
     if header["delivery"] != expected_delivery:
@@ -265,7 +311,7 @@ def key_order(stream: str, key: dict[str, Any]):
 
 
 class Receiver:
-    def __init__(self, db_path: str, token: str, prefix: str = "/noop-sync"):
+    def __init__(self, db_path: str, token: str, prefix: str = "/noop-sync", supported_streams=None):
         if len(token) < 32:
             raise ValueError("bearer token must contain at least 32 characters")
         prefix = "/" + prefix.strip("/")
@@ -276,7 +322,17 @@ class Receiver:
         self.db_path = db_path
         self.token = token
         self.prefix = prefix
+        self.supported_streams = parse_supported_streams(None) if supported_streams is None else frozenset(supported_streams)
+        if not self.supported_streams.issubset(REGISTRY):
+            raise ValueError("supported streams contain an unknown protocol 1.0 stream")
         self._initialize()
+
+    def capabilities(self):
+        return {
+            "type": "capabilities",
+            "protocolVersion": "1.0",
+            "streams": [name for name in REGISTRY if name in self.supported_streams],
+        }
 
     def _connect(self):
         self._secure_database_parent()
@@ -318,7 +374,7 @@ class Receiver:
                 os.chmod(path, 0o600)
 
     def _initialize(self):
-        with self._connect() as db:
+        with closing(self._connect()) as db, db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS records (
@@ -372,7 +428,7 @@ class Receiver:
         self.authenticate(authorization)
         if content_type is None or content_type.split(";", 1)[0].strip().lower() != "application/x-ndjson":
             fail(415, "unsupported_media_type")
-        parsed = parse_batch(body)
+        parsed = parse_batch(body, self.supported_streams)
         header = parsed["header"]
         digest = hashlib.sha256(body).hexdigest()
         db = self._connect()
@@ -546,9 +602,16 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         receiver = self.server.receiver
-        if self.path != receiver.prefix + "/health":
-            return self._error(404, "not_found")
-        self._json(200, {"status": "ok", "protocolVersion": "1.0"})
+        try:
+            if self.path == receiver.prefix + "/health":
+                return self._json(200, {"status": "ok", "protocolVersion": "1.0"})
+            if self.path != receiver.prefix:
+                fail(404, "not_found")
+            authorization = self._one_header("Authorization", required=True)
+            receiver.authenticate(authorization)
+            self._json(200, receiver.capabilities())
+        except ReceiverError as exc:
+            self._error(exc.status, exc.code)
 
     def do_POST(self):
         receiver = self.server.receiver
@@ -564,7 +627,8 @@ class Handler(BaseHTTPRequestHandler):
                 fail(400, "duplicate_security_header")
             if transfer_encoding:
                 fail(400, "transfer_encoding_not_supported")
-            if content_encoding and content_encoding[0].strip().lower() != "identity":
+            normalized_encoding = content_encoding[0].strip().lower() if content_encoding else "identity"
+            if normalized_encoding not in {"identity", "gzip"}:
                 fail(415, "content_encoding_not_supported")
             if content_type.split(";", 1)[0].strip().lower() != "application/x-ndjson":
                 fail(415, "unsupported_media_type")
@@ -572,12 +636,15 @@ class Handler(BaseHTTPRequestHandler):
                 length = int(raw_length)
             except ValueError:
                 fail(400, "invalid_content_length")
-            if length < 0 or length > MAX_BODY:
+            if length < 0 or length > MAX_WIRE_BODY_BYTES:
+                fail(413, "body_too_large")
+            if normalized_encoding == "identity" and length > MAX_BODY_BYTES:
                 fail(413, "body_too_large")
             receiver.authenticate(authorization)
-            body = self.rfile.read(length)
-            if len(body) != length:
+            wire_body = self.rfile.read(length)
+            if len(wire_body) != length:
                 fail(400, "short_request_body")
+            body = decode_request_body(wire_body, normalized_encoding)
             ack = receiver.handle_post(
                 self.path,
                 authorization,
@@ -670,7 +737,11 @@ def main(argv=None):
     token = load_token()
     if not token:
         parser.error("NOOP_SYNC_TOKEN or NOOP_SYNC_TOKEN_FILE must be set")
-    receiver = Receiver(args.db, token, args.prefix)
+    try:
+        supported_streams = parse_supported_streams(os.environ.get("NOOP_SYNC_STREAMS"))
+    except ValueError as exc:
+        parser.error(str(exc))
+    receiver = Receiver(args.db, token, args.prefix, supported_streams)
     server = BoundedThreadingHTTPServer((args.host, args.port), Handler)
     server.receiver = receiver
     print(f"noop-sync listening on {args.host}:{args.port}{receiver.prefix}", file=sys.stderr)
