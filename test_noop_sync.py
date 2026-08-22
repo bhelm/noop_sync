@@ -132,6 +132,55 @@ class ReceiverTest(unittest.TestCase):
         self.assertEqual(1, first["acceptedRows"])
         self.assertEqual(1, len(self.rows()))
 
+    def test_receiver_state_id_survives_reopen_and_can_be_rotated(self):
+        original = self.receiver.receiver_state_id
+        self.assertRegex(original, r"^[0-9a-f-]{36}$")
+        self.assertEqual(original, Receiver(self.db, TOKEN).receiver_state_id)
+
+        backup_path = str(Path(self.tmp.name) / "backup.sqlite3")
+        with sqlite3.connect(self.db) as source, sqlite3.connect(backup_path) as destination:
+            source.backup(destination)
+        self.assertEqual(original, Receiver(backup_path, TOKEN).receiver_state_id)
+
+        self.post(append_body())
+        rotated = self.receiver.rotate_receiver_state_id()
+        self.assertNotEqual(original, rotated)
+        self.assertEqual(rotated, Receiver(self.db, TOKEN).receiver_state_id)
+        self.assertEqual(1, len(self.rows()))
+
+    def test_rotation_drops_old_idempotency_generation_so_a_baseline_repairs_lost_records(self):
+        body = append_body()
+        self.post(body)
+        with sqlite3.connect(self.db) as db:
+            db.execute("DELETE FROM records")
+            self.assertEqual(1, db.execute("SELECT COUNT(*) FROM batches").fetchone()[0])
+
+        self.receiver.rotate_receiver_state_id()
+        self.post(body)
+
+        self.assertEqual(1, len(self.rows()))
+
+    def test_same_version_extensions_are_preserved_but_keys_and_known_types_stay_strict(self):
+        header, record = [json.loads(line) for line in append_body().splitlines()]
+        header["futureHeader"] = {"optional": True}
+        record["futureRecord"] = "ignored"
+        record["data"]["futureMetric"] = {"value": 7}
+        self.post(encode(header, [record]))
+        self.assertIn('"futureMetric":{"value":7}', self.rows()[0][2])
+
+        header["batchId"] = uid(990)
+        record["key"]["futureKey"] = 1
+        with self.assertRaises(ReceiverError) as caught:
+            self.post(encode(header, [record]))
+        self.assertEqual("registry_mismatch", caught.exception.code)
+
+        del record["key"]["futureKey"]
+        record["data"]["bpm"] = "61"
+        header["batchId"] = uid(991)
+        with self.assertRaises(ReceiverError) as caught:
+            self.post(encode(header, [record]))
+        self.assertEqual("invalid_data_type", caught.exception.code)
+
     def test_conflicting_batch_id_is_409_and_does_not_modify_data(self):
         batch_id = uid(4)
         self.post(append_body(batch_id, bpm=61))
@@ -146,7 +195,6 @@ class ReceiverTest(unittest.TestCase):
             b"\xef\xbb\xbf" + append_body(),
             append_body().replace(b'"bpm":61', b'"bpm":"61"'),
             append_body().replace(b'"stream":"hrSample"', b'"stream":"unknown"'),
-            append_body().replace(b'"bpm":61', b'"bpm":61,"extra":1'),
             append_body().replace(b'"bpm":61', b'"other":61'),
             append_body().replace(b'"bpm":61', b'"bpm":61').replace(b'\n', b'\xff', 1),
             b"x" * (1_048_576 + 1),
@@ -417,7 +465,10 @@ class HttpHandlerTest(unittest.TestCase):
         missing = self.request("GET", "/noop-sync")
         wrong = self.request("GET", "/noop-sync", headers={"Authorization": "Bearer " + "w" * 32})
         status, content_type, payload = self.request(
-            "GET", "/noop-sync", headers={"Authorization": "Bearer " + TOKEN}
+            "GET", "/noop-sync", headers={
+                "Authorization": "Bearer " + TOKEN,
+                "NOOP-Push-Accept-Version": "1.0",
+            }
         )
 
         self.assertEqual(401, missing[0])
@@ -429,6 +480,7 @@ class HttpHandlerTest(unittest.TestCase):
             {
                 "type": "capabilities",
                 "protocolVersion": "1.0",
+                "receiverStateId": self.server.receiver.receiver_state_id,
                 "streams": ["hrSample", "dailyMetric"],
             },
             json.loads(payload),
@@ -436,6 +488,40 @@ class HttpHandlerTest(unittest.TestCase):
         self.assertEqual(404, self.request(
             "GET", "/noop-sync?capabilities=1", headers={"Authorization": "Bearer " + TOKEN}
         )[0])
+
+    def test_capabilities_require_explicit_version_negotiation_and_advertise_db_continuity(self):
+        auth = {"Authorization": "Bearer " + TOKEN}
+        missing = self.request("GET", "/noop-sync", headers=auth)
+        unsupported = self.request(
+            "GET", "/noop-sync", headers={**auth, "NOOP-Push-Accept-Version": "2.0, 1.9"}
+        )
+        malformed = self.request(
+            "GET", "/noop-sync", headers={**auth, "NOOP-Push-Accept-Version": "1.0, latest"}
+        )
+        selected = self.request(
+            "GET", "/noop-sync", headers={**auth, "NOOP-Push-Accept-Version": "1.1, 1.0"}
+        )
+
+        self.assertEqual(400, missing[0])
+        self.assertEqual("required_header_missing", json.loads(missing[2])["code"])
+        self.assertEqual(406, unsupported[0])
+        self.assertEqual("protocol_version_not_acceptable", json.loads(unsupported[2])["code"])
+        self.assertEqual(400, malformed[0])
+        self.assertEqual("invalid_version_header", json.loads(malformed[2])["code"])
+        self.assertEqual(200, selected[0])
+        capabilities = json.loads(selected[2])
+        self.assertEqual("1.0", capabilities["protocolVersion"])
+        self.assertEqual(self.server.receiver.receiver_state_id, capabilities["receiverStateId"])
+
+    def test_protocol_errors_have_a_bounded_machine_readable_shape(self):
+        status, content_type, payload = self.request("GET", "/missing")
+        self.assertEqual(404, status)
+        self.assertEqual("application/json", content_type)
+        self.assertLessEqual(len(payload), 256)
+        self.assertEqual(
+            {"type": "error", "protocolVersion": "1.0", "code": "not_found"},
+            json.loads(payload),
+        )
 
     def test_http_enforces_content_length_encoding_type_and_app_body_cap(self):
         headers = {"Authorization": "Bearer " + TOKEN, "Content-Type": "application/x-ndjson"}

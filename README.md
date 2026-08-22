@@ -11,8 +11,11 @@ Alpine base, runs as UID/GID 10001, and supports a read-only root filesystem wit
 
 - `GET <prefix>` (default `/noop-sync`)
   - requires the same bearer authorization as uploads
-  - returns the protocol version and the configured subset of the fixed v1 stream registry
-  - contains no records, identifiers, commands, URLs, or dynamic field names
+  - requires `NOOP-Push-Accept-Version`, a comma-separated list of exact versions accepted by the
+    client (for example `1.1, 1.0`)
+  - selects `1.0`, or returns `406 protocol_version_not_acceptable` when there is no intersection
+  - returns the selected version, persistent `receiverStateId`, and configured v1 stream subset
+  - contains no records, source/device identifiers, commands, URLs, or dynamic field names
 - `POST <prefix>` (default `/noop-sync`)
   - `Authorization: Bearer <token>`
   - `Content-Type: application/x-ndjson; charset=utf-8`
@@ -25,7 +28,11 @@ Alpine base, runs as UID/GID 10001, and supports a read-only root filesystem wit
   - unauthenticated liveness response containing only `status` and `protocolVersion`
   - never returns source IDs, device IDs, records, database details, or credentials
 
-Paths are exact: query strings, trailing path segments, and unsupported methods are rejected.
+Paths are exact: query strings, trailing path segments, and unsupported methods are rejected. There
+is no capability-discovery fallback: a missing or invalid discovery response must prevent upload.
+Protocol failures are bounded JSON objects shaped as
+`{"type":"error","protocolVersion":"1.0","code":"..."}`; they contain no request data or
+free-form exception text.
 
 By default the receiver implements the complete 1.0 registry (eight append streams and four mutable
 streams). `NOOP_SYNC_STREAMS` can narrow that registry; the capability response advertises the same
@@ -35,18 +42,50 @@ scopes records by `(sourceId, deviceId, stream, key)`, and provides:
 Changing the allowlist affects future uploads only. Removing a stream does not delete rows already
 stored by the receiver; adding it again lets clients resume from their retained per-stream cursor.
 
+`receiverStateId` is a random UUID stored inside SQLite. Clients include it in their local progress
+namespace, so a fresh or replaced receiver database cannot accidentally inherit progress for an older
+receiver. An exact database migration preserves the ID. After restoring an older point-in-time backup,
+rotate it as described below so clients replay data available under their normal protocol horizons.
+
 - append upserts;
 - decoded-request-byte SHA-256 idempotency for `(sourceId, deviceId, batchId)`: the canonical NDJSON
   bytes emitted by the client are hashed after content decoding, so byte-identical `identity` and
   `gzip` deliveries are the same batch;
 - conflict rejection when a batch, part, or replacement ID is reused inconsistently;
-- generation fencing per exact source/device/stream/window, so late parts from a superseded replacement
-  can never overwrite a newer completed snapshot (parts may still arrive in any order);
+- generation fencing per source/device/stream: a sender may have at most one incomplete replacement
+  generation for that scope. Starting another generation supersedes every older incomplete generation,
+  even with different window bounds. A new late part receives `409 replacement_superseded` and cannot
+  overwrite the newer snapshot; parts of the active generation may still arrive in any order;
 - authoritative mutable subwindows down to a single day, allowing clients to omit unchanged days while
   an empty changed-day replacement still propagates deletions;
 - durable multipart staging;
 - atomic `replace_window` apply with absence-means-delete only after every part is present;
-- strict UUID, cursor, type, finite-number, key, schema, ordering, window, UTF-8, and NDJSON checks.
+- strict UUID, cursor, known-member type, finite-number, natural-key, ordering, window, UTF-8, and
+  NDJSON checks. Natural-key members are exact because they define identity. Every known `data` member
+  remains required and type-checked, while unknown header, record, window, and `data` members are
+  accepted; unknown `data` members are retained. This permits additive same-major extensions without
+  weakening the selected version's known schema.
+
+## Receiver continuity and rotation
+
+The database creates its `receiverStateId` once and preserves it in backups. Do not edit the
+`receiver_metadata` table manually. To intentionally start a new continuity generation, first stop
+the serving process so no client can observe the old ID after rotation, then run:
+
+```sh
+docker compose stop noop_sync
+docker compose run --rm --no-deps noop_sync --rotate-receiver-state-id
+docker compose up -d
+```
+
+The command atomically replaces the UUID, clears the old batch-idempotency and replacement-staging
+generation, and prints the new value. It does not delete health records. Clearing old acknowledgements
+is required because clients deliberately recreate deterministic batch IDs during the forced baseline;
+otherwise an old acknowledgement could prevent missing receiver records from being repaired. Rotate
+after replacing the database with a different dataset or restoring an older point-in-time backup. Do
+not rotate for an in-place software update, token change, or lossless database migration. A changed ID
+intentionally makes clients discard endpoint progress and replay; normal append idempotency and
+replacement-window limits then apply inside the new generation.
 
 ## Docker Compose
 
@@ -117,7 +156,8 @@ paths into the configured prefix; exact-path rejection is part of the receiver b
 The built-in server admits exactly two concurrent request workers and applies a three-second socket
 timeout. Authorization and singleton security-header validation complete before any request body is
 read; short bodies and duplicate security headers are rejected. Capability discovery is also
-authenticated and returns only the fixed registry subset configured by the operator.
+authenticated, requires explicit version negotiation, and returns only the fixed registry subset
+configured by the operator plus the database continuity UUID.
 
 Only `identity` and one complete RFC 1952 `gzip` member are accepted. Unknown encodings return `415`.
 Malformed or truncated gzip data, trailing bytes, and concatenated gzip members return `400`; decoded

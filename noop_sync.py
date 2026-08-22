@@ -30,9 +30,13 @@ MAX_RECORDS = 5_000
 MAX_REPLACEMENT_RECORDS = 1_000
 MAX_REPLACEMENT_BYTES = 2 * 1_048_576
 MAX_PARTS = 1_000
+PROTOCOL_VERSION = "1.0"
+SUPPORTED_PROTOCOL_VERSIONS = (PROTOCOL_VERSION,)
+VERSION_HEADER = "NOOP-Push-Accept-Version"
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
 SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 PREFIX_RE = re.compile(r"^/[A-Za-z0-9._~/-]+$")
+VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+$")
 
 
 def _spec(keys, data, selector=None):
@@ -103,6 +107,20 @@ def parse_supported_streams(raw: str | None) -> frozenset[str]:
     if unknown:
         raise ValueError("supported streams contain an unknown protocol 1.0 stream")
     return frozenset(names)
+
+
+def select_protocol_version(raw: str) -> str:
+    """Select the first supported exact version in the sender's bounded preference list."""
+    if len(raw) > 1_024:
+        fail(400, "invalid_version_header")
+    offered = [item.strip() for item in raw.split(",")]
+    if (not offered or any(not VERSION_RE.fullmatch(item) for item in offered)
+            or len(offered) != len(set(offered))):
+        fail(400, "invalid_version_header")
+    for requested in offered:
+        if requested in SUPPORTED_PROTOCOL_VERSIONS:
+            return requested
+    fail(406, "protocol_version_not_acceptable")
 
 
 class ReceiverError(Exception):
@@ -254,7 +272,10 @@ def parse_batch(body: bytes, supported_streams=None) -> dict[str, Any]:
         key, data = record.get("key"), record.get("data")
         if not isinstance(key, dict) or not isinstance(data, dict):
             fail(422, "invalid_record")
-        if set(key) != set(spec["keys"]) or set(data) != set(spec["data"]):
+        # Natural keys are protocol identity and therefore exact. Data may gain
+        # optional same-major members; retain them while still requiring and
+        # validating every member known by this selected version.
+        if set(key) != set(spec["keys"]) or not set(spec["data"]).issubset(data):
             fail(422, "registry_mismatch")
         if any(not valid_typed(key[name], kind) for name, kind in spec["keys"].items()):
             fail(422, "invalid_key_type")
@@ -327,10 +348,11 @@ class Receiver:
             raise ValueError("supported streams contain an unknown protocol 1.0 stream")
         self._initialize()
 
-    def capabilities(self):
+    def capabilities(self, protocol_version=PROTOCOL_VERSION):
         return {
             "type": "capabilities",
-            "protocolVersion": "1.0",
+            "protocolVersion": protocol_version,
+            "receiverStateId": self.receiver_state_id,
             "streams": [name for name in REGISTRY if name in self.supported_streams],
         }
 
@@ -377,6 +399,9 @@ class Receiver:
         with closing(self._connect()) as db, db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript("""
+                CREATE TABLE IF NOT EXISTS receiver_metadata (
+                    key TEXT PRIMARY KEY, value TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS records (
                     source_id TEXT NOT NULL, device_id TEXT NOT NULL, stream TEXT NOT NULL,
                     key_json TEXT NOT NULL, data_json TEXT NOT NULL,
@@ -414,6 +439,36 @@ class Receiver:
                       REFERENCES replacement_sets(source_id, device_id, stream, replacement_id)
                 );
             """)
+            db.execute(
+                "INSERT OR IGNORE INTO receiver_metadata(key,value) VALUES('receiver_state_id',?)",
+                (str(uuid.uuid4()),),
+            )
+            state = db.execute(
+                "SELECT value FROM receiver_metadata WHERE key='receiver_state_id'"
+            ).fetchone()
+            if not state or not valid_uuid(state[0]):
+                raise RuntimeError("database contains an invalid receiver_state_id")
+            self.receiver_state_id = state[0]
+
+    def rotate_receiver_state_id(self) -> str:
+        """Start a new continuity and idempotency generation without deleting health records."""
+        replacement = str(uuid.uuid4())
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            # Deterministic client batch IDs repeat during the forced baseline. Old ACKs must not
+            # short-circuit reapplication when rotation is repairing a partial/stale receiver.
+            db.execute("DELETE FROM replacement_parts")
+            db.execute("DELETE FROM replacement_sets")
+            db.execute("DELETE FROM replacement_windows")
+            db.execute("DELETE FROM batches")
+            db.execute(
+                """INSERT INTO receiver_metadata(key,value) VALUES('receiver_state_id',?)
+                   ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+                (replacement,),
+            )
+        self.receiver_state_id = replacement
+        self._secure_database_files()
+        return replacement
 
     def authenticate(self, authorization: str | None) -> None:
         if authorization is None:
@@ -604,12 +659,14 @@ class Handler(BaseHTTPRequestHandler):
         receiver = self.server.receiver
         try:
             if self.path == receiver.prefix + "/health":
-                return self._json(200, {"status": "ok", "protocolVersion": "1.0"})
+                return self._json(200, {"status": "ok", "protocolVersion": PROTOCOL_VERSION})
             if self.path != receiver.prefix:
                 fail(404, "not_found")
             authorization = self._one_header("Authorization", required=True)
             receiver.authenticate(authorization)
-            self._json(200, receiver.capabilities())
+            version_offer = self._one_header(VERSION_HEADER, required=True)
+            selected = select_protocol_version(version_offer)
+            self._json(200, receiver.capabilities(selected))
         except ReceiverError as exc:
             self._error(exc.status, exc.code)
 
@@ -678,7 +735,7 @@ class Handler(BaseHTTPRequestHandler):
     do_DELETE = do_PUT
 
     def _error(self, status, code):
-        self._json(status, {"error": code})
+        self._json(status, {"type": "error", "protocolVersion": PROTOCOL_VERSION, "code": code})
 
     def _json(self, status, value):
         body = canonical(value).encode()
@@ -733,6 +790,11 @@ def main(argv=None):
     parser.add_argument("--port", type=int, default=int(os.environ.get("NOOP_SYNC_PORT", "8080")))
     parser.add_argument("--db", default=os.environ.get("NOOP_SYNC_DB", "data/noop_sync.sqlite3"))
     parser.add_argument("--prefix", default=os.environ.get("NOOP_SYNC_PREFIX", "/noop-sync"))
+    parser.add_argument(
+        "--rotate-receiver-state-id",
+        action="store_true",
+        help="rotate the persisted receiver continuity ID and exit (stop the serving process first)",
+    )
     args = parser.parse_args(argv)
     token = load_token()
     if not token:
@@ -742,6 +804,9 @@ def main(argv=None):
     except ValueError as exc:
         parser.error(str(exc))
     receiver = Receiver(args.db, token, args.prefix, supported_streams)
+    if args.rotate_receiver_state_id:
+        print(receiver.rotate_receiver_state_id())
+        return
     server = BoundedThreadingHTTPServer((args.host, args.port), Handler)
     server.receiver = receiver
     print(f"noop-sync listening on {args.host}:{args.port}{receiver.prefix}", file=sys.stderr)
