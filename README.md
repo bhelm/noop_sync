@@ -135,10 +135,60 @@ docker run -d --name noop_sync \
 | `NOOP_SYNC_DB` | `data/noop_sync.sqlite3` (`/data/noop_sync.sqlite3` in image) | SQLite path in a dedicated private directory |
 | `NOOP_SYNC_TOKEN_FILE` | unset | Preferred UTF-8 bearer-token secret file |
 | `NOOP_SYNC_TOKEN` | unset | Direct token, intended only for local development |
+| `NOOP_SYNC_MCP_ENABLED` | false | Explicitly enable the optional read-only MCP endpoint |
+| `NOOP_SYNC_MCP_PATH` | `/mcp` | Exact MCP Streamable HTTP path when enabled |
+| `NOOP_SYNC_MCP_TOKEN_FILE` | unset | Preferred separate MCP read-token file |
+| `NOOP_SYNC_MCP_TOKEN` | unset | Direct MCP read token, local development only |
 
 Set exactly one token source. Tokens must contain at least 32 characters; generate 48 random bytes as
 shown above. The process refuses a short token, ambiguous token sources, malformed
 prefixes, newline-bearing tokens, or unreadable secret files. Tokens and bodies are never logged.
+
+## Optional read-only MCP API
+
+MCP is disabled by default. In that state `/mcp` is not a route, no MCP token is read, and no MCP
+database connection or other runtime object is created. To enable it, set `NOOP_SYNC_MCP_ENABLED=true`
+and configure exactly one MCP token source. The read token must be at least 32 characters and must
+differ from the push token. Mount a second secret file in production; do not put either token in the
+image or source tree.
+
+With Docker Compose, create `secrets/noop_sync_mcp_token` with ownership readable by container UID
+10001 and mode `0400`, then enable the optional override explicitly:
+
+```sh
+docker compose -f compose.yaml -f compose.mcp.yaml up -d --build
+```
+
+The endpoint implements stateless MCP Streamable HTTP (`2025-06-18`) JSON responses for `initialize`,
+`ping`, `tools/list`, and `tools/call`. It intentionally offers no SSE stream and no write operation.
+Its fixed tools are:
+
+- `noop_server_info`: receiver/read capabilities, limits, and missing/partial semantics;
+- `noop_list_sources`: installation/device scopes containing records;
+- `noop_health_summary`: stored `dailyMetric` rows in a half-open calendar-day range;
+- `noop_sleep_sessions`: stored `sleepSession` rows in a half-open Unix-time range;
+- `noop_activities`: stored `workout` rows in a half-open Unix-time range;
+- `noop_timeseries`: bounded raw or bucketed heart-rate, RR, battery, and raw sensor values.
+
+The API never recomputes a health metric. Nullable fields remain null, missing rows are not
+interpolated, Unix timestamps are UTC instants, and the original timezone of calendar-day keys was
+not stored by PUSH_PROTOCOL 1.0. Raw skin-temperature and respiration registers remain explicitly
+raw. Pagination is a signed, query-bound live keyset view rather than a point-in-time snapshot;
+`partial` and `nextCursor` say when another bounded page is available. A record value over 128 KiB is
+reported as omitted metadata rather than materialized through MCP. Requests are capped at 64 KiB,
+tool results at 512 KiB, pages at 200 rows, database work at approximately two seconds, and aggregate
+timeseries responses at 500 buckets.
+
+On the first MCP-enabled start, the receiver backfills the internal indexed timestamp selector for
+existing append streams in one transaction and records a migration marker. This does not alter keys,
+values, acknowledgements, or PUSH_PROTOCOL behavior; subsequent uploads maintain the selector as
+part of their normal upsert. Large existing databases can therefore make the first enabled start
+take longer, while disabled deployments perform no MCP migration or read initialization.
+
+This read surface is deliberately separate from PUSH_PROTOCOL capability discovery and does not
+change upload validation, acknowledgements, storage semantics, or receiver continuity. Opaque
+artifacts and future `noopbak` files should use a separate artifact-store contract; they are not
+health streams and are not exposed by these tools.
 
 ## Reverse proxy requirements
 

@@ -1,0 +1,11 @@
+services:
+  noop_sync:
+    environment:
+      NOOP_SYNC_MCP_ENABLED: "true"
+      NOOP_SYNC_MCP_PATH: ${NOOP_SYNC_MCP_PATH:-/mcp}
+      NOOP_SYNC_MCP_TOKEN_FILE: /run/secrets/noop_sync_mcp_token
+    volumes:
+      - type: bind
+        source: ${NOOP_SYNC_MCP_SECRET_PATH:-./secrets/noop_sync_mcp_token}
+        target: /run/secrets/noop_sync_mcp_token
+        read_only: true

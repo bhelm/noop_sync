@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 from contextlib import closing
 import datetime as dt
 import hashlib
@@ -16,6 +17,7 @@ import socket
 import sqlite3
 import sys
 import threading
+import time
 import uuid
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -30,6 +32,14 @@ MAX_RECORDS = 5_000
 MAX_REPLACEMENT_RECORDS = 1_000
 MAX_REPLACEMENT_BYTES = 2 * 1_048_576
 MAX_PARTS = 1_000
+MAX_MCP_BODY_BYTES = 64 * 1024
+MAX_MCP_PAGE_SIZE = 200
+MAX_MCP_TIMESERIES_BUCKETS = 500
+MAX_MCP_RESULT_BYTES = 512 * 1024
+MAX_MCP_RECORD_BYTES = 128 * 1024
+MAX_MCP_KEY_BYTES = 16 * 1024
+MAX_MCP_HTTP_BYTES = 640 * 1024
+MCP_READ_VERSION = "1.0"
 PROTOCOL_VERSION = "1.0"
 SUPPORTED_PROTOCOL_VERSIONS = (PROTOCOL_VERSION,)
 VERSION_HEADER = "NOOP-Push-Accept-Version"
@@ -37,6 +47,16 @@ UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{
 SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 PREFIX_RE = re.compile(r"^/[A-Za-z0-9._~/-]+$")
 VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+$")
+
+
+class MCPReadError(Exception):
+    """Bounded, machine-readable failure from the optional read surface."""
+
+    def __init__(self, code: str, message: str, *, rpc_code: int = -32602):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.rpc_code = rpc_code
 
 
 def _spec(keys, data, selector=None):
@@ -90,6 +110,7 @@ REGISTRY = {
         "day",
     ),
 }
+APPEND_STREAMS = frozenset(list(REGISTRY)[:8])
 
 
 def parse_supported_streams(raw: str | None) -> frozenset[str]:
@@ -545,7 +566,23 @@ class Receiver:
             return key["day"], None
         if selector == "startTs":
             return None, key["startTs"]
+        if stream in APPEND_STREAMS and "ts" in key:
+            return None, key["ts"]
         return None, None
+
+    def prepare_mcp_timeseries_index(self) -> None:
+        """One-time, opt-in backfill; future append writes maintain selector_ts directly."""
+        with closing(self._connect()) as db, db:
+            marker = db.execute("SELECT value FROM receiver_metadata WHERE key='mcp_ts_index_v1'").fetchone()
+            if marker and marker[0] == "complete":
+                return
+            placeholders = ",".join("?" for _ in APPEND_STREAMS)
+            db.execute(
+                f"""UPDATE records SET selector_ts=CAST(json_extract(key_json,'$.ts') AS INTEGER)
+                    WHERE stream IN ({placeholders}) AND selector_ts IS NULL""",
+                tuple(APPEND_STREAMS),
+            )
+            db.execute("INSERT OR REPLACE INTO receiver_metadata(key,value) VALUES('mcp_ts_index_v1','complete')")
 
     def _upsert(self, db, header, record):
         day, timestamp = self._selector(header["stream"], record["key"])
@@ -641,6 +678,313 @@ class Receiver:
         db.execute(sql, params)
 
 
+class MCPReadAPI:
+    """Optional MCP 2025-03-26 read surface over the receiver's current records."""
+
+    PROTOCOL_VERSION = "2025-06-18"
+    TIMESERIES = {
+        "heart_rate": ("hrSample", "$.bpm", "bpm"),
+        "rr_interval": ("rrInterval", "$.rrMs", "ms"),
+        "battery_soc": ("battery", "$.soc", "stored_raw"),
+        "skin_temperature_raw": ("skinTempSample", "$.raw", "stored_raw"),
+        "respiration_raw": ("respSample", "$.raw", "stored_raw"),
+    }
+
+    def __init__(self, receiver: Receiver, token: str, path: str = "/mcp"):
+        if len(token) < 32 or len(token) > 8192 or any(ch in token for ch in "\r\n\x00"):
+            raise ValueError("MCP read token must contain 32 to 8192 safe characters")
+        path = "/" + path.strip("/")
+        if path == receiver.prefix or path == receiver.prefix + "/health":
+            raise ValueError("MCP path must not overlap the push protocol")
+        if path == "/" or not PREFIX_RE.fullmatch(path) or "//" in path:
+            raise ValueError("MCP path must be a non-root URL path")
+        self.receiver = receiver
+        self.token = token
+        self.path = path
+        self._read_slot = threading.BoundedSemaphore(1)
+        receiver.prepare_mcp_timeseries_index()
+
+    def authenticate(self, authorization: str | None) -> None:
+        if authorization is None:
+            raise MCPReadError("authorization_required", "Authorization is required", rpc_code=-32001)
+        if not hmac.compare_digest(authorization, "Bearer " + self.token):
+            raise MCPReadError("authorization_failed", "Authorization failed", rpc_code=-32001)
+
+    @staticmethod
+    def _tools():
+        bounded_page = {"type": "integer", "minimum": 1, "maximum": MAX_MCP_PAGE_SIZE, "default": 100}
+        scope = {
+            "sourceId": {"type": "string", "format": "uuid"},
+            "deviceId": {"type": "string", "minLength": 1, "maxLength": 512},
+        }
+        tools = [
+            {"name": "noop_server_info", "description": "Describe this receiver and its read capabilities; returns no health records.", "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
+            {"name": "noop_list_sources", "description": "List installation and device scopes that have stored records.", "inputSchema": {"type": "object", "properties": {"pageSize": bounded_page, "cursor": {"type": "string", "maxLength": 2048}}, "additionalProperties": False}},
+            {"name": "noop_health_summary", "description": "Return stored dailyMetric rows. Values may be null; no metric is inferred or recomputed.", "inputSchema": {"type": "object", "properties": {**scope, "startDay": {"type": "string", "format": "date"}, "endDayExclusive": {"type": "string", "format": "date"}, "pageSize": bounded_page, "cursor": {"type": "string", "maxLength": 2048}}, "required": ["sourceId", "deviceId"], "additionalProperties": False}},
+            {"name": "noop_sleep_sessions", "description": "Return stored sleepSession rows ordered by start time. Unix timestamps are UTC instants; the sender's local timezone was not stored.", "inputSchema": {"type": "object", "properties": {**scope, "startInclusive": {"type": "integer"}, "endExclusive": {"type": "integer"}, "pageSize": bounded_page, "cursor": {"type": "string", "maxLength": 2048}}, "required": ["sourceId", "deviceId"], "additionalProperties": False}},
+            {"name": "noop_activities", "description": "Return stored workout rows ordered by start time. Only workouts stored by PUSH_PROTOCOL are returned.", "inputSchema": {"type": "object", "properties": {**scope, "startInclusive": {"type": "integer"}, "endExclusive": {"type": "integer"}, "pageSize": bounded_page, "cursor": {"type": "string", "maxLength": 2048}}, "required": ["sourceId", "deviceId"], "additionalProperties": False}},
+            {"name": "noop_timeseries", "description": "Return bounded raw or bucket-aggregated stored samples. Raw sensor units stay raw and are not converted into clinical metrics.", "inputSchema": {"type": "object", "properties": {**scope, "metric": {"type": "string", "enum": list(MCPReadAPI.TIMESERIES)}, "startInclusive": {"type": "integer"}, "endExclusive": {"type": "integer"}, "bucketSeconds": {"type": "integer", "enum": [60, 300, 900, 3600, 86400]}, "pageSize": bounded_page, "cursor": {"type": "string", "maxLength": 2048}}, "required": ["sourceId", "deviceId", "metric", "startInclusive", "endExclusive"], "additionalProperties": False}},
+        ]
+        for tool in tools:
+            tool["annotations"] = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
+        return tools
+
+    def handle(self, body: bytes) -> dict[str, Any] | None:
+        if len(body) > MAX_MCP_BODY_BYTES:
+            raise MCPReadError("request_too_large", "MCP request exceeds 64 KiB", rpc_code=-32600)
+        request = parse_json(body)
+        stack = [(request, 1)]
+        while stack:
+            value, depth = stack.pop()
+            if depth > 32:
+                raise MCPReadError("invalid_request", "JSON nesting exceeds 32 levels", rpc_code=-32600)
+            if isinstance(value, dict):
+                stack.extend((item, depth + 1) for item in value.values())
+            elif isinstance(value, list):
+                stack.extend((item, depth + 1) for item in value)
+        if not isinstance(request, dict) or request.get("jsonrpc") != "2.0" or not isinstance(request.get("method"), str):
+            raise MCPReadError("invalid_request", "Invalid JSON-RPC request", rpc_code=-32600)
+        has_id = "id" in request
+        request_id = request.get("id")
+        if has_id and (request_id is None or isinstance(request_id, bool) or not isinstance(request_id, (str, int))):
+            raise MCPReadError("invalid_request", "JSON-RPC id must be a string or integer", rpc_code=-32600)
+        method = request["method"]
+        params = request.get("params", {})
+        if not isinstance(params, dict):
+            raise MCPReadError("invalid_params", "params must be an object")
+        if method == "notifications/initialized":
+            return None
+        if method == "initialize":
+            if (not isinstance(params.get("protocolVersion"), str)
+                    or not isinstance(params.get("capabilities"), dict)
+                    or not isinstance(params.get("clientInfo"), dict)
+                    or not isinstance(params["clientInfo"].get("name"), str)
+                    or not isinstance(params["clientInfo"].get("version"), str)):
+                raise MCPReadError("invalid_params", "initialize requires protocolVersion, capabilities, and clientInfo")
+            result = {"protocolVersion": self.PROTOCOL_VERSION, "capabilities": {"tools": {"listChanged": False}}, "serverInfo": {"name": "noop-sync-read", "version": MCP_READ_VERSION}}
+        elif method == "tools/list":
+            result = {"tools": self._tools()}
+        elif method == "tools/call":
+            name = params.get("name")
+            arguments = params.get("arguments", {})
+            if not isinstance(name, str) or not isinstance(arguments, dict):
+                raise MCPReadError("invalid_params", "tools/call requires name and object arguments")
+            try:
+                if not self._read_slot.acquire(blocking=False):
+                    raise MCPReadError("read_busy", "Another MCP read is already running; retry shortly", rpc_code=-32004)
+                try:
+                    value = self.call_tool(name, arguments)
+                finally:
+                    self._read_slot.release()
+                if len(canonical(value).encode()) > MAX_MCP_RESULT_BYTES:
+                    raise MCPReadError("result_too_large", "Result exceeds the MCP response limit; request a smaller page", rpc_code=-32003)
+            except MCPReadError as exc:
+                error = {"code": exc.code, "message": exc.message}
+                result = {"content": [{"type": "text", "text": canonical(error)}], "structuredContent": {"error": error}, "isError": True}
+                if not has_id:
+                    return None
+                return {"jsonrpc": "2.0", "id": request_id, "result": result}
+            result = {"content": [{"type": "text", "text": "Structured read result attached."}], "structuredContent": value, "isError": False}
+        elif method == "ping":
+            result = {}
+        else:
+            raise MCPReadError("method_not_found", "Method not found", rpc_code=-32601)
+        if not has_id:
+            return None
+        return {"jsonrpc": "2.0", "id": request_id, "result": result}
+
+    def call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        methods = {
+            "noop_server_info": lambda: self._server_info(args),
+            "noop_list_sources": lambda: self._list_sources(args),
+            "noop_health_summary": lambda: self._records("dailyMetric", args, "day"),
+            "noop_sleep_sessions": lambda: self._records("sleepSession", args, "timestamp"),
+            "noop_activities": lambda: self._records("workout", args, "timestamp"),
+            "noop_timeseries": lambda: self._timeseries(args),
+        }
+        selected = methods.get(name)
+        if selected is None:
+            raise MCPReadError("tool_not_found", "Unknown read tool", rpc_code=-32601)
+        try:
+            return selected()
+        except MCPReadError:
+            raise
+        except sqlite3.Error:
+            raise MCPReadError("database_unavailable", "The receiver database is temporarily unavailable", rpc_code=-32002)
+
+    @staticmethod
+    def _reject_unknown(args, allowed):
+        if set(args) - set(allowed):
+            raise MCPReadError("invalid_params", "Unknown tool argument")
+
+    @staticmethod
+    def _page_size(args):
+        value = args.get("pageSize", 100)
+        if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_MCP_PAGE_SIZE:
+            raise MCPReadError("invalid_params", f"pageSize must be 1..{MAX_MCP_PAGE_SIZE}")
+        return value
+
+    def _cursor(self, raw, kind, context=None):
+        if raw is None:
+            return None
+        if not isinstance(raw, str) or len(raw) > 2048:
+            raise MCPReadError("invalid_cursor", "Cursor is invalid")
+        try:
+            encoded, signature = raw.split(".", 1)
+            expected = hmac.new(self.token.encode(), encoded.encode(), hashlib.sha256).hexdigest()
+            if not hmac.compare_digest(signature, expected):
+                raise ValueError
+            padding = "=" * (-len(encoded) % 4)
+            value = json.loads(base64.urlsafe_b64decode(encoded + padding))
+            context_hash = hashlib.sha256(canonical(context or {}).encode()).hexdigest()
+            if (value.get("kind") != kind or value.get("receiverStateId") != self.receiver.receiver_state_id
+                    or value.get("contextHash") != context_hash):
+                raise ValueError
+            return value
+        except (ValueError, TypeError, KeyError, json.JSONDecodeError):
+            raise MCPReadError("invalid_cursor", "Cursor is invalid or expired")
+
+    def _make_cursor(self, kind, context=None, **values):
+        context_hash = hashlib.sha256(canonical(context or {}).encode()).hexdigest()
+        payload = canonical({"kind": kind, "receiverStateId": self.receiver.receiver_state_id, "contextHash": context_hash, **values}).encode()
+        encoded = base64.urlsafe_b64encode(payload).decode().rstrip("=")
+        return encoded + "." + hmac.new(self.token.encode(), encoded.encode(), hashlib.sha256).hexdigest()
+
+    def _connect(self):
+        db = sqlite3.connect(Path(self.receiver.db_path).resolve().as_uri() + "?mode=ro", uri=True, timeout=2)
+        db.execute("PRAGMA query_only=ON")
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA busy_timeout=2000")
+        deadline = time.monotonic() + 2.0
+        db.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, 10_000)
+        return db
+
+    def _server_info(self, args=None):
+        self._reject_unknown(args or {}, set())
+        return {"readApiVersion": MCP_READ_VERSION, "receiverStateId": self.receiver.receiver_state_id, "pushProtocolVersion": PROTOCOL_VERSION, "streams": [name for name in REGISTRY if name in self.receiver.supported_streams], "tools": [tool["name"] for tool in self._tools()], "limits": {"maxPageSize": MAX_MCP_PAGE_SIZE, "maxTimeseriesBuckets": MAX_MCP_TIMESERIES_BUCKETS, "maxRequestBytes": MAX_MCP_BODY_BYTES}, "semantics": {"readOnly": True, "consistency": "live-keyset", "timestampTimezone": "UTC", "calendarDayTimezone": "sender-local-unknown", "missing": "absent rows are not inferred; nullable stored fields remain null", "partial": "partial is true when another bounded page is available"}}
+
+    def _list_sources(self, args=None):
+        args = args or {}
+        self._reject_unknown(args, {"pageSize", "cursor"})
+        limit = self._page_size(args)
+        context = {}
+        cursor = self._cursor(args.get("cursor"), "sources", context)
+        after = (cursor or {}).get("last", ["", ""])
+        with closing(self._connect()) as db:
+            rows = db.execute("""SELECT source_id,device_id
+                FROM records WHERE (source_id > ? OR (source_id=? AND device_id>?))
+                GROUP BY source_id,device_id ORDER BY source_id,device_id LIMIT ?""", (after[0], after[0], after[1], limit + 1)).fetchall()
+        partial = len(rows) > limit
+        rows = rows[:limit]
+        values = [{"sourceId": r[0], "deviceId": r[1]} for r in rows]
+        next_cursor = self._make_cursor("sources", context, last=[rows[-1][0], rows[-1][1]]) if partial else None
+        return {"sources": values, "nextCursor": next_cursor, "partial": partial}
+
+    def _scope(self, args, allowed):
+        self._reject_unknown(args, allowed | {"sourceId", "deviceId", "pageSize", "cursor"})
+        source, device = args.get("sourceId"), args.get("deviceId")
+        if not valid_uuid(source) or not isinstance(device, str) or not device or len(device) > 512:
+            raise MCPReadError("invalid_params", "sourceId or deviceId is invalid")
+        return source, device, self._page_size(args)
+
+    def _records(self, stream, args, selector_kind):
+        source, device, limit = self._scope(args, {"startDay", "endDayExclusive"} if selector_kind == "day" else {"startInclusive", "endExclusive"})
+        if selector_kind == "day":
+            start, end = args.get("startDay", "0001-01-01"), args.get("endDayExclusive", "9999-12-31")
+            if not valid_day(start) or not valid_day(end) or start >= end:
+                raise MCPReadError("invalid_range", "Day range must be a non-empty half-open ISO date range")
+            column = "selector_day"
+        else:
+            start, end = args.get("startInclusive", -62135596800), args.get("endExclusive", 253402300800)
+            if isinstance(start, bool) or isinstance(end, bool) or not isinstance(start, int) or not isinstance(end, int) or start >= end:
+                raise MCPReadError("invalid_range", "Timestamp range must be non-empty and half-open")
+            column = "selector_ts"
+        context = {"sourceId": source, "deviceId": device, "stream": stream, "start": start, "end": end}
+        cursor = self._cursor(args.get("cursor"), stream, context)
+        last_selector, last_rowid = (cursor or {}).get("last", [start, 0])
+        with closing(self._connect()) as db:
+            query = db.execute(f"""SELECT
+                    CASE WHEN length(CAST(key_json AS BLOB))<=? THEN key_json ELSE NULL END,
+                    length(CAST(key_json AS BLOB)),
+                    CASE WHEN length(CAST(data_json AS BLOB))<=? THEN data_json ELSE NULL END,
+                    length(CAST(data_json AS BLOB)),{column},rowid FROM records
+                WHERE source_id=? AND device_id=? AND stream=? AND {column}>=? AND {column}<?
+                  AND ({column}>? OR ({column}=? AND rowid>?))
+                ORDER BY {column},rowid LIMIT ?""", (MAX_MCP_KEY_BYTES, MAX_MCP_RECORD_BYTES, source, device, stream, start, end, last_selector, last_selector, last_rowid, limit + 1))
+            rows, result_bytes, partial = [], 0, False
+            while len(rows) <= limit:
+                row = query.fetchone()
+                if row is None:
+                    break
+                charge = (len(row[0].encode()) if row[0] is not None else 128) + (len(row[2].encode()) if row[2] is not None else 128) + 256
+                if rows and result_bytes + charge > MAX_MCP_RESULT_BYTES:
+                    partial = True
+                    break
+                rows.append(row)
+                result_bytes += charge
+            if len(rows) > limit:
+                partial = True
+                rows = rows[:limit]
+        records = [{**({"key": json.loads(r[0])} if r[0] is not None else {"keyOmitted": {"reason": "too_large_for_mcp", "bytes": r[1]}}), **({"data": json.loads(r[2])} if r[2] is not None else {"dataOmitted": {"reason": "too_large_for_mcp", "bytes": r[3]}})} for r in rows]
+        next_cursor = self._make_cursor(stream, context, last=[rows[-1][4], rows[-1][5]]) if partial and rows else None
+        return {"sourceId": source, "deviceId": device, "stream": stream, "records": records, "nextCursor": next_cursor, "partial": partial, "timezone": "sender-local-unknown" if selector_kind == "day" else "UTC", "missing": "not inferred"}
+
+    def _timeseries(self, args):
+        source, device, limit = self._scope(args, {"metric", "startInclusive", "endExclusive", "bucketSeconds"})
+        metric = args.get("metric")
+        if metric not in self.TIMESERIES:
+            raise MCPReadError("invalid_metric", "Metric is not a supported stored timeseries")
+        start, end = args.get("startInclusive"), args.get("endExclusive")
+        if isinstance(start, bool) or isinstance(end, bool) or not isinstance(start, int) or not isinstance(end, int) or start >= end:
+            raise MCPReadError("invalid_range", "Timestamp range must be non-empty and half-open")
+        bucket = args.get("bucketSeconds")
+        if bucket is not None and bucket not in {60, 300, 900, 3600, 86400}:
+            raise MCPReadError("invalid_params", "Unsupported bucketSeconds")
+        if bucket is None and end - start > 86_400:
+            raise MCPReadError("range_too_large", "Raw timeseries reads are limited to 24 hours")
+        if bucket is not None and end - start > bucket * 5_000:
+            raise MCPReadError("range_too_large", "Timeseries range exceeds 5,000 requested buckets")
+        stream, value_path, unit = self.TIMESERIES[metric]
+        context = {"sourceId": source, "deviceId": device, "metric": metric, "start": start, "end": end, "bucket": bucket}
+        cursor = self._cursor(args.get("cursor"), "timeseries:" + metric, context)
+        value_column = "key_json" if metric == "rr_interval" else "data_json"
+        value_expr = f"CAST(json_extract({value_column}, ?) AS REAL)"
+        if bucket is None:
+            last_ts, last_key = (cursor or {}).get("last", [start - 1, ""])
+            with closing(self._connect()) as db:
+                rows = db.execute(f"""SELECT selector_ts,
+                        {value_expr},key_json FROM records
+                    WHERE source_id=? AND device_id=? AND stream=?
+                      AND json_extract({value_column}, ?) IS NOT NULL
+                      AND selector_ts>=? AND selector_ts<?
+                      AND (selector_ts>? OR (selector_ts=? AND key_json>?))
+                    ORDER BY selector_ts,key_json LIMIT ?""",
+                    (value_path, source, device, stream, value_path, start, end, last_ts, last_ts, last_key, limit + 1)).fetchall()
+            partial = len(rows) > limit
+            selected = rows[:limit]
+            values = [{"timestamp": ts, "value": value} for ts, value, _ in selected if value is not None]
+            next_last = [selected[-1][0], selected[-1][2]] if partial else None
+        else:
+            after_bucket = (cursor or {}).get("afterBucket", (start // bucket) * bucket - bucket)
+            page_start = max(start, after_bucket + bucket)
+            cap = min(limit, MAX_MCP_TIMESERIES_BUCKETS)
+            with closing(self._connect()) as db:
+                rows = db.execute(f"""SELECT (selector_ts / ?) * ?,
+                        COUNT({value_expr}),MIN({value_expr}),MAX({value_expr}),AVG({value_expr})
+                    FROM records WHERE source_id=? AND device_id=? AND stream=?
+                      AND json_extract({value_column}, ?) IS NOT NULL
+                      AND selector_ts>=? AND selector_ts<?
+                    GROUP BY 1 HAVING ((selector_ts / ?) * ?)>?
+                    ORDER BY 1 LIMIT ?""", (bucket, bucket, value_path, value_path, value_path, value_path,
+                    source, device, stream, value_path, page_start, end, bucket, bucket, after_bucket, cap + 1)).fetchall()
+            partial = len(rows) > cap
+            selected = rows[:cap]
+            values = [{"startInclusive": ts, "endExclusive": ts + bucket, "count": count, "min": minimum, "max": maximum, "average": average} for ts, count, minimum, maximum, average in selected]
+            next_last = selected[-1][0] if partial else None
+        next_cursor = (self._make_cursor("timeseries:" + metric, context, **({"last": next_last} if bucket is None else {"afterBucket": next_last})) if partial else None)
+        return {"sourceId": source, "deviceId": device, "metric": metric, "unit": unit, "values": values, "nextCursor": next_cursor, "partial": partial, "timezone": "UTC", "missing": "empty intervals and null values are omitted; no interpolation"}
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "noop-sync/1.0"
     request_deadline = 10.0
@@ -667,6 +1011,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         receiver = self.server.receiver
         try:
+            mcp = getattr(receiver, "mcp_read", None)
+            if mcp is not None and self.path == mcp.path:
+                fail(405, "method_not_allowed")
             if self.path == receiver.prefix + "/health":
                 return self._json(200, {"status": "ok", "protocolVersion": PROTOCOL_VERSION})
             if self.path != receiver.prefix:
@@ -681,6 +1028,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         receiver = self.server.receiver
+        mcp = getattr(receiver, "mcp_read", None)
+        if mcp is not None and self.path == mcp.path:
+            return self._do_mcp(mcp)
+        if self.path != receiver.prefix:
+            return self._error(404, "not_found")
         try:
             if self.path != receiver.prefix:
                 fail(404, "not_found")
@@ -724,6 +1076,83 @@ class Handler(BaseHTTPRequestHandler):
             self._error(408, "request_timeout")
         except Exception:
             self._error(500, "internal_error")
+
+    def _do_mcp(self, mcp):
+        request_id = None
+        notification = False
+        try:
+            auth_values = self.headers.get_all("Authorization", [])
+            if not auth_values:
+                return self._mcp_json(401, {"jsonrpc": "2.0", "id": None, "error": {"code": -32001, "message": "Authorization is required", "data": {"code": "authorization_required"}}})
+            if len(auth_values) != 1:
+                return self._mcp_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "A security header was repeated", "data": {"code": "duplicate_security_header"}}})
+            authorization = auth_values[0]
+            try:
+                mcp.authenticate(authorization)
+            except MCPReadError as exc:
+                status = 401 if exc.code == "authorization_required" else 403
+                return self._mcp_json(status, {"jsonrpc": "2.0", "id": None, "error": {"code": exc.rpc_code, "message": exc.message, "data": {"code": exc.code}}})
+            if self.headers.get_all("Origin", []):
+                return self._mcp_json(403, {"jsonrpc": "2.0", "id": None, "error": {"code": -32001, "message": "Browser origins are not allowed", "data": {"code": "origin_not_allowed"}}})
+            protocol_headers = self.headers.get_all("MCP-Protocol-Version", [])
+            if len(protocol_headers) > 1 or (protocol_headers and protocol_headers[0] != mcp.PROTOCOL_VERSION):
+                return self._mcp_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "MCP protocol version is not supported", "data": {"code": "protocol_version_not_supported"}}})
+            if self.headers.get_all("Transfer-Encoding", []) or self.headers.get_all("Content-Encoding", []):
+                raise MCPReadError("encoding_not_supported", "MCP requests require identity encoding", rpc_code=-32600)
+            types = self.headers.get_all("Content-Type", [])
+            lengths = self.headers.get_all("Content-Length", [])
+            if len(types) != 1 or len(lengths) != 1:
+                raise MCPReadError("required_or_duplicate_header", "Content-Type and Content-Length must occur exactly once", rpc_code=-32600)
+            content_type, raw_length = types[0], lengths[0]
+            if content_type.split(";", 1)[0].strip().lower() != "application/json":
+                raise MCPReadError("unsupported_media_type", "MCP requires application/json", rpc_code=-32600)
+            try:
+                length = int(raw_length)
+            except ValueError:
+                raise MCPReadError("invalid_content_length", "Content-Length is invalid", rpc_code=-32600)
+            if length < 0 or length > MAX_MCP_BODY_BYTES:
+                raise MCPReadError("request_too_large", "MCP request exceeds 64 KiB", rpc_code=-32600)
+            body = self.rfile.read(length)
+            if len(body) != length:
+                raise MCPReadError("short_request_body", "Request body ended early", rpc_code=-32600)
+            try:
+                parsed = parse_json(body)
+                request_id = parsed.get("id") if isinstance(parsed, dict) else None
+                notification = isinstance(parsed, dict) and "id" not in parsed
+                response = mcp.handle(body)
+            except ReceiverError:
+                raise MCPReadError("parse_error", "Malformed JSON", rpc_code=-32700)
+            if response is None:
+                self.send_response(202)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self._mcp_json(200, response)
+        except MCPReadError as exc:
+            if notification:
+                self.send_response(202)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self._mcp_json(200, {"jsonrpc": "2.0", "id": request_id, "error": {"code": exc.rpc_code, "message": exc.message, "data": {"code": exc.code}}})
+        except Exception:
+            self._mcp_json(200, {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32603, "message": "Internal error", "data": {"code": "internal_error"}}})
+
+    def _mcp_json(self, status, value):
+        body = canonical(value).encode()
+        if len(body) > MAX_MCP_HTTP_BYTES:
+            status = 200
+            body = canonical({"jsonrpc": "2.0", "id": None, "error": {"code": -32003, "message": "Response exceeds the MCP limit", "data": {"code": "result_too_large"}}}).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def _one_header(self, name, required=False):
         values = self.headers.get_all(name, [])
@@ -816,6 +1245,16 @@ def main(argv=None):
     if args.rotate_receiver_state_id:
         print(receiver.rotate_receiver_state_id())
         return
+    enabled = os.environ.get("NOOP_SYNC_MCP_ENABLED", "").lower()
+    if enabled not in {"", "0", "false", "1", "true"}:
+        parser.error("NOOP_SYNC_MCP_ENABLED must be true/false or 1/0")
+    if enabled in {"1", "true"}:
+        mcp_token = load_named_token("NOOP_SYNC_MCP_TOKEN", "NOOP_SYNC_MCP_TOKEN_FILE")
+        if not mcp_token:
+            parser.error("MCP is enabled but NOOP_SYNC_MCP_TOKEN or NOOP_SYNC_MCP_TOKEN_FILE is not set")
+        if hmac.compare_digest(mcp_token, token):
+            parser.error("MCP read token must differ from the push token")
+        receiver.mcp_read = MCPReadAPI(receiver, mcp_token, os.environ.get("NOOP_SYNC_MCP_PATH", "/mcp"))
     server = BoundedThreadingHTTPServer((args.host, args.port), Handler)
     server.receiver = receiver
     print(f"noop-sync listening on {args.host}:{args.port}{receiver.prefix}", file=sys.stderr)
@@ -823,23 +1262,27 @@ def main(argv=None):
 
 
 def load_token() -> str | None:
-    direct = os.environ.get("NOOP_SYNC_TOKEN")
-    token_file = os.environ.get("NOOP_SYNC_TOKEN_FILE")
+    return load_named_token("NOOP_SYNC_TOKEN", "NOOP_SYNC_TOKEN_FILE")
+
+
+def load_named_token(direct_name: str, file_name: str) -> str | None:
+    direct = os.environ.get(direct_name)
+    token_file = os.environ.get(file_name)
     if direct and token_file:
-        raise SystemExit("set only one of NOOP_SYNC_TOKEN and NOOP_SYNC_TOKEN_FILE")
+        raise SystemExit(f"set only one of {direct_name} and {file_name}")
     if not token_file:
         return direct
     try:
         with open(token_file, "rb") as handle:
             raw = handle.read(8194)
     except OSError as exc:
-        raise SystemExit("could not read NOOP_SYNC_TOKEN_FILE") from exc
+        raise SystemExit(f"could not read {file_name}") from exc
     if len(raw) > 8193:
-        raise SystemExit("NOOP_SYNC_TOKEN_FILE is too large")
+        raise SystemExit(f"{file_name} is too large")
     try:
         return raw.decode("utf-8").rstrip("\r\n")
     except UnicodeDecodeError as exc:
-        raise SystemExit("NOOP_SYNC_TOKEN_FILE must be UTF-8") from exc
+        raise SystemExit(f"{file_name} must be UTF-8") from exc
 
 
 if __name__ == "__main__":
