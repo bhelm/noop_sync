@@ -570,19 +570,48 @@ class Receiver:
             return None, key["ts"]
         return None, None
 
-    def prepare_mcp_timeseries_index(self) -> None:
-        """One-time, opt-in backfill; future append writes maintain selector_ts directly."""
+    def migrate_mcp_timeseries_chunk(self, limit: int) -> bool:
+        """Backfill at most ``limit`` append rows; return true only when complete."""
+        if not 1 <= limit <= 900:
+            raise ValueError("MCP migration chunk must be 1..900 rows")
         with closing(self._connect()) as db, db:
             marker = db.execute("SELECT value FROM receiver_metadata WHERE key='mcp_ts_index_v1'").fetchone()
             if marker and marker[0] == "complete":
-                return
+                return True
             placeholders = ",".join("?" for _ in APPEND_STREAMS)
-            db.execute(
-                f"""UPDATE records SET selector_ts=CAST(json_extract(key_json,'$.ts') AS INTEGER)
-                    WHERE stream IN ({placeholders}) AND selector_ts IS NULL""",
-                tuple(APPEND_STREAMS),
-            )
-            db.execute("INSERT OR REPLACE INTO receiver_metadata(key,value) VALUES('mcp_ts_index_v1','complete')")
+            cursor_row = db.execute(
+                "SELECT value FROM receiver_metadata WHERE key='mcp_ts_cursor_v1'"
+            ).fetchone()
+            after_rowid = int(cursor_row[0]) if cursor_row else 0
+            targets = db.execute(
+                f"""SELECT rowid FROM records
+                    WHERE rowid>? AND stream IN ({placeholders}) AND selector_ts IS NULL
+                    ORDER BY rowid LIMIT ?""",
+                (after_rowid, *tuple(APPEND_STREAMS), limit),
+            ).fetchall()
+            if not targets:
+                db.execute("INSERT OR REPLACE INTO receiver_metadata(key,value) VALUES('mcp_ts_index_v1','complete')")
+                db.execute("DELETE FROM receiver_metadata WHERE key='mcp_ts_cursor_v1'")
+                complete = True
+            else:
+                last_rowid = targets[-1][0]
+                target_ids = [row[0] for row in targets]
+                target_placeholders = ",".join("?" for _ in target_ids)
+                db.execute(
+                    f"""UPDATE records SET selector_ts=CAST(json_extract(key_json,'$.ts') AS INTEGER)
+                        WHERE rowid IN ({target_placeholders}) AND selector_ts IS NULL""",
+                    target_ids,
+                )
+                db.execute(
+                    "INSERT OR REPLACE INTO receiver_metadata(key,value) VALUES('mcp_ts_cursor_v1',?)",
+                    (str(last_rowid),),
+                )
+                complete = False
+        # Keep WAL growth bounded. PASSIVE never blocks ingest/readers and is safe if it cannot
+        # checkpoint every frame in this round.
+        with closing(self._connect()) as db:
+            db.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        return complete
 
     def _upsert(self, db, header, record):
         day, timestamp = self._selector(header["stream"], record["key"])
@@ -702,7 +731,35 @@ class MCPReadAPI:
         self.token = token
         self.path = path
         self._read_slot = threading.BoundedSemaphore(1)
-        receiver.prepare_mcp_timeseries_index()
+        self._index_lock = threading.Lock()
+        self.timeseries_index_status = "pending"
+        self._index_failure = None
+
+    def run_timeseries_indexer(self, chunk_size: int = 500) -> None:
+        """Resume the bounded migration; never let storage failure escape to server startup."""
+        with self._index_lock:
+            if self.timeseries_index_status in {"ready", "indexing"}:
+                return
+            self.timeseries_index_status = "indexing"
+        try:
+            while not self.receiver.migrate_mcp_timeseries_chunk(chunk_size):
+                time.sleep(0.05)
+            with self._index_lock:
+                self.timeseries_index_status = "ready"
+                self._index_failure = None
+        except (sqlite3.Error, OSError, ValueError):
+            with self._index_lock:
+                self.timeseries_index_status = "failed"
+                self._index_failure = "storage_unavailable"
+
+    def start_timeseries_indexer(self, chunk_size: int = 500) -> None:
+        thread = threading.Thread(
+            target=self.run_timeseries_indexer,
+            args=(chunk_size,),
+            name="noop-mcp-timeseries-index",
+            daemon=True,
+        )
+        thread.start()
 
     def authenticate(self, authorization: str | None) -> None:
         if authorization is None:
@@ -861,7 +918,7 @@ class MCPReadAPI:
 
     def _server_info(self, args=None):
         self._reject_unknown(args or {}, set())
-        return {"readApiVersion": MCP_READ_VERSION, "receiverStateId": self.receiver.receiver_state_id, "pushProtocolVersion": PROTOCOL_VERSION, "streams": [name for name in REGISTRY if name in self.receiver.supported_streams], "tools": [tool["name"] for tool in self._tools()], "limits": {"maxPageSize": MAX_MCP_PAGE_SIZE, "maxTimeseriesBuckets": MAX_MCP_TIMESERIES_BUCKETS, "maxRequestBytes": MAX_MCP_BODY_BYTES}, "semantics": {"readOnly": True, "consistency": "live-keyset", "timestampTimezone": "UTC", "calendarDayTimezone": "sender-local-unknown", "missing": "absent rows are not inferred; nullable stored fields remain null", "partial": "partial is true when another bounded page is available"}}
+        return {"readApiVersion": MCP_READ_VERSION, "receiverStateId": self.receiver.receiver_state_id, "pushProtocolVersion": PROTOCOL_VERSION, "streams": [name for name in REGISTRY if name in self.receiver.supported_streams], "tools": [tool["name"] for tool in self._tools()], "timeseriesIndex": {"status": self.timeseries_index_status}, "limits": {"maxPageSize": MAX_MCP_PAGE_SIZE, "maxTimeseriesBuckets": MAX_MCP_TIMESERIES_BUCKETS, "maxRequestBytes": MAX_MCP_BODY_BYTES}, "semantics": {"readOnly": True, "consistency": "live-keyset", "timestampTimezone": "UTC", "calendarDayTimezone": "sender-local-unknown", "missing": "absent rows are not inferred; nullable stored fields remain null", "partial": "partial is true when another bounded page is available"}}
 
     def _list_sources(self, args=None):
         args = args or {}
@@ -930,6 +987,9 @@ class MCPReadAPI:
         return {"sourceId": source, "deviceId": device, "stream": stream, "records": records, "nextCursor": next_cursor, "partial": partial, "timezone": "sender-local-unknown" if selector_kind == "day" else "UTC", "missing": "not inferred"}
 
     def _timeseries(self, args):
+        if self.timeseries_index_status != "ready":
+            code = "timeseries_index_failed" if self.timeseries_index_status == "failed" else "timeseries_indexing"
+            raise MCPReadError(code, "Timeseries reads are temporarily unavailable while the historical index is prepared", rpc_code=-32005)
         source, device, limit = self._scope(args, {"metric", "startInclusive", "endExclusive", "bucketSeconds"})
         metric = args.get("metric")
         if metric not in self.TIMESERIES:
@@ -1257,6 +1317,8 @@ def main(argv=None):
         receiver.mcp_read = MCPReadAPI(receiver, mcp_token, os.environ.get("NOOP_SYNC_MCP_PATH", "/mcp"))
     server = BoundedThreadingHTTPServer((args.host, args.port), Handler)
     server.receiver = receiver
+    if hasattr(receiver, "mcp_read"):
+        receiver.mcp_read.start_timeseries_indexer()
     print(f"noop-sync listening on {args.host}:{args.port}{receiver.prefix}", file=sys.stderr)
     server.serve_forever()
 

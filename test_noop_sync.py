@@ -447,7 +447,6 @@ class MCPReadAPITest(unittest.TestCase):
         self.db = str(Path(self.tmp.name) / "mcp.sqlite3")
         self.receiver = Receiver(self.db, TOKEN)
         self.mcp_token = "m" * 48
-        self.api = MCPReadAPI(self.receiver, self.mcp_token)
         rows = [
             (SOURCE, DEVICE, "dailyMetric", '{"day":"2026-08-24"}', '{"avgHrv":42.5,"recovery":null,"totalSleepMin":420}', "2026-08-24", None),
             (SOURCE, DEVICE, "sleepSession", '{"startTs":1000}', '{"endTs":2000,"efficiency":null,"restingHr":55}', None, 1000),
@@ -457,6 +456,8 @@ class MCPReadAPITest(unittest.TestCase):
         ]
         with sqlite3.connect(self.db) as db:
             db.executemany("INSERT INTO records VALUES (?,?,?,?,?,?,?)", rows)
+        self.api = MCPReadAPI(self.receiver, self.mcp_token)
+        self.api.run_timeseries_indexer(chunk_size=10)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -539,10 +540,42 @@ class MCPReadAPITest(unittest.TestCase):
         receiver = Receiver(other_db, TOKEN)
         with sqlite3.connect(other_db) as db:
             db.execute("INSERT INTO records VALUES (?,?,?,?,?,?,?)", (SOURCE, DEVICE, "hrSample", '{"ts":77}', '{"bpm":55}', None, None))
-        MCPReadAPI(receiver, self.mcp_token)
+        api = MCPReadAPI(receiver, self.mcp_token)
+        self.assertEqual("pending", api.timeseries_index_status)
+        api.run_timeseries_indexer(chunk_size=1)
         with sqlite3.connect(other_db) as db:
             self.assertEqual(77, db.execute("SELECT selector_ts FROM records").fetchone()[0])
             self.assertEqual("complete", db.execute("SELECT value FROM receiver_metadata WHERE key='mcp_ts_index_v1'").fetchone()[0])
+
+    def test_timeseries_backfill_is_chunked_and_resumes_from_persisted_rowid(self):
+        other_db = str(Path(self.tmp.name) / "chunks.sqlite3")
+        receiver = Receiver(other_db, TOKEN)
+        with sqlite3.connect(other_db) as db:
+            db.executemany("INSERT INTO records VALUES (?,?,?,?,?,?,?)", [
+                (SOURCE, DEVICE, "hrSample", json.dumps({"ts": ts}, separators=(",", ":")), '{"bpm":55}', None, None)
+                for ts in range(1, 6)
+            ])
+        self.assertFalse(receiver.migrate_mcp_timeseries_chunk(2))
+        with sqlite3.connect(other_db) as db:
+            self.assertEqual(2, db.execute("SELECT COUNT(*) FROM records WHERE selector_ts IS NOT NULL").fetchone()[0])
+            self.assertIsNotNone(db.execute("SELECT value FROM receiver_metadata WHERE key='mcp_ts_cursor_v1'").fetchone())
+        self.assertFalse(receiver.migrate_mcp_timeseries_chunk(2))
+        self.assertFalse(receiver.migrate_mcp_timeseries_chunk(2))
+        self.assertTrue(receiver.migrate_mcp_timeseries_chunk(2))
+        with sqlite3.connect(other_db) as db:
+            self.assertEqual(5, db.execute("SELECT COUNT(*) FROM records WHERE selector_ts IS NOT NULL").fetchone()[0])
+            self.assertIsNone(db.execute("SELECT value FROM receiver_metadata WHERE key='mcp_ts_cursor_v1'").fetchone())
+
+    def test_full_during_background_indexing_does_not_break_mcp_or_receiver(self):
+        receiver = Receiver(str(Path(self.tmp.name) / "full.sqlite3"), TOKEN)
+        api = MCPReadAPI(receiver, self.mcp_token)
+        receiver.migrate_mcp_timeseries_chunk = lambda _limit: (_ for _ in ()).throw(sqlite3.OperationalError("database or disk is full"))
+        api.run_timeseries_indexer(chunk_size=1)
+        self.assertEqual("failed", api.timeseries_index_status)
+        self.assertEqual("failed", api.call_tool("noop_server_info", {})["timeseriesIndex"]["status"])
+        with self.assertRaisesRegex(Exception, "temporarily unavailable"):
+            api.call_tool("noop_timeseries", {"sourceId": SOURCE, "deviceId": DEVICE, "metric": "heart_rate", "startInclusive": 0, "endExclusive": 60})
+        self.assertEqual([], api.call_tool("noop_list_sources", {})["sources"])
 
     def test_large_natural_key_is_omitted_without_blocking_the_view(self):
         huge_key = json.dumps({"sport": "x" * (520 * 1024), "startTs": 5000}, separators=(",", ":"), sort_keys=True)

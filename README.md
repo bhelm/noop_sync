@@ -179,11 +179,15 @@ reported as omitted metadata rather than materialized through MCP. Requests are 
 tool results at 512 KiB, pages at 200 rows, database work at approximately two seconds, and aggregate
 timeseries responses at 500 buckets.
 
-On the first MCP-enabled start, the receiver backfills the internal indexed timestamp selector for
-existing append streams in one transaction and records a migration marker. This does not alter keys,
-values, acknowledgements, or PUSH_PROTOCOL behavior; subsequent uploads maintain the selector as
-part of their normal upsert. Large existing databases can therefore make the first enabled start
-take longer, while disabled deployments perform no MCP migration or read initialization.
+On the first MCP-enabled start, a background worker backfills the internal indexed timestamp selector
+for existing append streams in small committed chunks and records a migration marker when complete.
+The HTTP server and ingest path start before this work; a full volume or other SQLite failure stops
+the worker without restarting the server. Other MCP tools remain available, while `noop_timeseries`
+returns a structured temporary-unavailable result until the index is complete. Restarting safely
+resumes the remaining null selectors. Each chunk passively checkpoints WAL so the migration does not
+need free space for a second database-sized transaction. This does not alter keys, values,
+acknowledgements, or PUSH_PROTOCOL behavior; subsequent uploads maintain the selector as part of
+their normal upsert. Disabled deployments perform no MCP migration or read initialization.
 
 This read surface is deliberately separate from PUSH_PROTOCOL capability discovery and does not
 change upload validation, acknowledgements, storage semantics, or receiver continuity. Opaque
