@@ -496,6 +496,15 @@ class Receiver:
             if existing:
                 if existing[0] != digest:
                     fail(409, "batch_id_conflict")
+                if header["delivery"] == "replace_window":
+                    replacement = db.execute(
+                        """SELECT superseded FROM replacement_sets
+                           WHERE source_id=? AND device_id=? AND stream=? AND replacement_id=?""",
+                        (header["sourceId"], header["deviceId"], header["stream"],
+                         header["window"]["replacementId"]),
+                    ).fetchone()
+                    if replacement and replacement[0]:
+                        fail(409, "replacement_superseded")
                 ack = json.loads(existing[1])
                 db.commit()
                 return ack

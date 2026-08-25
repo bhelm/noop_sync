@@ -360,6 +360,18 @@ class ReceiverTest(unittest.TestCase):
         self.assertEqual(1, len(rows))
         self.assertIn('"notes":"new"', rows[0][2])
 
+    def test_superseded_replacement_rejects_retry_of_previously_accepted_part(self):
+        old_id, new_id = uid(540), uid(541)
+        old_part = replacement_body(old_id, uid(542), 1, 2, [])
+        self.post(old_part)
+        self.post(replacement_body(new_id, uid(543), 1, 1, []))
+
+        with self.assertRaises(ReceiverError) as caught:
+            self.post(old_part)
+
+        self.assertEqual(409, caught.exception.status)
+        self.assertEqual("replacement_superseded", caught.exception.code)
+
     def test_shifted_new_window_fences_late_part_from_older_generation(self):
         old_id, new_id = uid(520), uid(521)
         old_one = {"type": "record", "key": {"day": "2026-08-10", "question": "a"},
