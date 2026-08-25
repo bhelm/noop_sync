@@ -21,6 +21,11 @@ services:
       NOOP_SYNC_PREFIX: ${NOOP_SYNC_PREFIX:-/noop-sync}
       NOOP_SYNC_STREAMS: ${NOOP_SYNC_STREAMS-hrSample,rrInterval,event,battery,spo2Sample,skinTempSample,respSample,gravitySample,dailyMetric,sleepSession,workout,journal}
       NOOP_SYNC_TOKEN_FILE: /run/secrets/noop_sync_token
+      NOOP_SYNC_MCP_ENABLED: ${NOOP_SYNC_MCP_ENABLED:-false}
+      NOOP_SYNC_MCP_PATH: ${NOOP_SYNC_MCP_PATH:-/mcp}
+      # Convenience for local Compose use. For production, mount a second secret and set
+      # NOOP_SYNC_MCP_TOKEN_FILE instead of putting the token in the environment.
+      NOOP_SYNC_MCP_TOKEN: ${NOOP_SYNC_MCP_TOKEN-}
     volumes:
       - noop_sync_data:/data
       - type: bind

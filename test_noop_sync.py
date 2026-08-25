@@ -18,6 +18,7 @@ from noop_sync import (
     MAX_BODY_BYTES,
     MAX_RECORDS,
     MAX_WIRE_BODY_BYTES,
+    MCPReadAPI,
     Receiver,
     ReceiverError,
     parse_supported_streams,
@@ -360,6 +361,18 @@ class ReceiverTest(unittest.TestCase):
         self.assertEqual(1, len(rows))
         self.assertIn('"notes":"new"', rows[0][2])
 
+    def test_superseded_replacement_rejects_retry_of_previously_accepted_part(self):
+        old_id, new_id = uid(540), uid(541)
+        old_part = replacement_body(old_id, uid(542), 1, 2, [])
+        self.post(old_part)
+        self.post(replacement_body(new_id, uid(543), 1, 1, []))
+
+        with self.assertRaises(ReceiverError) as caught:
+            self.post(old_part)
+
+        self.assertEqual(409, caught.exception.status)
+        self.assertEqual("replacement_superseded", caught.exception.code)
+
     def test_shifted_new_window_fences_late_part_from_older_generation(self):
         old_id, new_id = uid(520), uid(521)
         old_one = {"type": "record", "key": {"day": "2026-08-10", "question": "a"},
@@ -428,6 +441,122 @@ class ReceiverTest(unittest.TestCase):
             parse_supported_streams("hrSample,futureTable")
 
 
+class MCPReadAPITest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = str(Path(self.tmp.name) / "mcp.sqlite3")
+        self.receiver = Receiver(self.db, TOKEN)
+        self.mcp_token = "m" * 48
+        self.api = MCPReadAPI(self.receiver, self.mcp_token)
+        rows = [
+            (SOURCE, DEVICE, "dailyMetric", '{"day":"2026-08-24"}', '{"avgHrv":42.5,"recovery":null,"totalSleepMin":420}', "2026-08-24", None),
+            (SOURCE, DEVICE, "sleepSession", '{"startTs":1000}', '{"endTs":2000,"efficiency":null,"restingHr":55}', None, 1000),
+            (SOURCE, DEVICE, "workout", '{"sport":"running","startTs":3000}', '{"durationS":1200,"endTs":4200,"source":"manual"}', None, 3000),
+            (SOURCE, DEVICE, "hrSample", '{"ts":100}', '{"bpm":60}', None, 100),
+            (SOURCE, DEVICE, "hrSample", '{"ts":130}', '{"bpm":66}', None, 130),
+        ]
+        with sqlite3.connect(self.db) as db:
+            db.executemany("INSERT INTO records VALUES (?,?,?,?,?,?,?)", rows)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_tools_are_fixed_and_server_info_is_honest_about_semantics(self):
+        response = self.api.handle(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).encode())
+        names = [tool["name"] for tool in response["result"]["tools"]]
+        self.assertEqual(["noop_server_info", "noop_list_sources", "noop_health_summary", "noop_sleep_sessions", "noop_activities", "noop_timeseries"], names)
+        info = self.api.call_tool("noop_server_info", {})
+        self.assertEqual("live-keyset", info["semantics"]["consistency"])
+        self.assertEqual("sender-local-unknown", info["semantics"]["calendarDayTimezone"])
+        failed = self.api.handle(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "noop_health_summary", "arguments": {}}}).encode())
+        self.assertTrue(failed["result"]["isError"])
+        self.assertEqual("invalid_params", failed["result"]["structuredContent"]["error"]["code"])
+
+        initialized = self.api.handle(json.dumps({"jsonrpc": "2.0", "id": "i", "method": "initialize", "params": {"protocolVersion": "2099-01-01", "capabilities": {}, "clientInfo": {"name": "future", "version": "1"}}}).encode())
+        self.assertEqual("2025-06-18", initialized["result"]["protocolVersion"])
+        with self.assertRaisesRegex(Exception, "id"):
+            self.api.handle(json.dumps({"jsonrpc": "2.0", "id": None, "method": "ping"}).encode())
+
+    def test_sources_and_user_facing_views_only_return_stored_values(self):
+        sources = self.api.call_tool("noop_list_sources", {})
+        self.assertEqual({"sourceId": SOURCE, "deviceId": DEVICE}, sources["sources"][0])
+        summary = self.api.call_tool("noop_health_summary", {"sourceId": SOURCE, "deviceId": DEVICE, "startDay": "2026-08-24", "endDayExclusive": "2026-08-25"})
+        self.assertIsNone(summary["records"][0]["data"]["recovery"])
+        self.assertEqual("not inferred", summary["missing"])
+        sleep = self.api.call_tool("noop_sleep_sessions", {"sourceId": SOURCE, "deviceId": DEVICE})
+        self.assertEqual(2000, sleep["records"][0]["data"]["endTs"])
+        activity = self.api.call_tool("noop_activities", {"sourceId": SOURCE, "deviceId": DEVICE})
+        self.assertEqual("running", activity["records"][0]["key"]["sport"])
+
+    def test_timeseries_raw_and_aggregate_are_bounded_and_do_not_invent_missing_samples(self):
+        args = {"sourceId": SOURCE, "deviceId": DEVICE, "metric": "heart_rate", "startInclusive": 0, "endExclusive": 200}
+        raw = self.api.call_tool("noop_timeseries", args)
+        self.assertEqual([60, 66], [sample["value"] for sample in raw["values"]])
+        aggregate = self.api.call_tool("noop_timeseries", {**args, "bucketSeconds": 300})
+        self.assertEqual(63, aggregate["values"][0]["average"])
+        self.assertIn("no interpolation", aggregate["missing"])
+        with self.assertRaisesRegex(Exception, "pageSize"):
+            self.api.call_tool("noop_timeseries", {**args, "pageSize": 201})
+
+    def test_cursor_is_tamper_evident_and_scoped_to_receiver_continuity(self):
+        first = self.api.call_tool("noop_list_sources", {"pageSize": 1})
+        # Add another scope so the first page has a continuation.
+        with sqlite3.connect(self.db) as db:
+            db.execute("INSERT INTO records VALUES (?,?,?,?,?,?,?)", (uid(8), "other", "hrSample", '{"ts":1}', '{"bpm":1}', None, None))
+        first = self.api.call_tool("noop_list_sources", {"pageSize": 1})
+        cursor = first["nextCursor"]
+        with self.assertRaisesRegex(Exception, "Cursor"):
+            self.api.call_tool("noop_list_sources", {"cursor": cursor[:-1] + ("0" if cursor[-1] != "0" else "1")})
+
+    def test_record_pages_omit_oversized_data_and_cursor_is_bound_to_query(self):
+        huge = json.dumps({"notes": "x" * (129 * 1024), "answeredYes": True, "numericValue": None}, separators=(",", ":"))
+        with sqlite3.connect(self.db) as db:
+            db.execute("INSERT INTO records VALUES (?,?,?,?,?,?,?)", (SOURCE, DEVICE, "dailyMetric", '{"day":"2026-08-25"}', huge, "2026-08-25", None))
+        result = self.api.call_tool("noop_health_summary", {"sourceId": SOURCE, "deviceId": DEVICE, "startDay": "2026-08-25", "endDayExclusive": "2026-08-26"})
+        self.assertEqual("too_large_for_mcp", result["records"][0]["dataOmitted"]["reason"])
+
+        with sqlite3.connect(self.db) as db:
+            db.execute("INSERT INTO records VALUES (?,?,?,?,?,?,?)", (SOURCE, DEVICE, "dailyMetric", '{"day":"2026-08-26"}', '{"recovery":50}', "2026-08-26", None))
+        first = self.api.call_tool("noop_health_summary", {"sourceId": SOURCE, "deviceId": DEVICE, "startDay": "2026-08-24", "endDayExclusive": "2026-08-27", "pageSize": 1})
+        with self.assertRaisesRegex(Exception, "Cursor"):
+            self.api.call_tool("noop_health_summary", {"sourceId": SOURCE, "deviceId": DEVICE, "startDay": "2026-08-25", "endDayExclusive": "2026-08-27", "cursor": first["nextCursor"]})
+
+    def test_mcp_database_connection_is_query_only(self):
+        with self.api._connect() as db:
+            with self.assertRaises(sqlite3.OperationalError):
+                db.execute("DELETE FROM records")
+
+    def test_timeseries_uses_indexed_selector_timestamp(self):
+        with self.api._connect() as db:
+            plan = db.execute("""EXPLAIN QUERY PLAN SELECT selector_ts FROM records
+                WHERE source_id=? AND device_id=? AND stream=? AND selector_ts>=? AND selector_ts<?
+                ORDER BY selector_ts,key_json LIMIT 10""", (SOURCE, DEVICE, "hrSample", 0, 200)).fetchall()
+        rendered = " ".join(row[3] for row in plan)
+        self.assertIn("records_window_ts", rendered)
+
+    def test_enabling_mcp_backfills_existing_append_timestamps_once(self):
+        other_db = str(Path(self.tmp.name) / "legacy.sqlite3")
+        receiver = Receiver(other_db, TOKEN)
+        with sqlite3.connect(other_db) as db:
+            db.execute("INSERT INTO records VALUES (?,?,?,?,?,?,?)", (SOURCE, DEVICE, "hrSample", '{"ts":77}', '{"bpm":55}', None, None))
+        MCPReadAPI(receiver, self.mcp_token)
+        with sqlite3.connect(other_db) as db:
+            self.assertEqual(77, db.execute("SELECT selector_ts FROM records").fetchone()[0])
+            self.assertEqual("complete", db.execute("SELECT value FROM receiver_metadata WHERE key='mcp_ts_index_v1'").fetchone()[0])
+
+    def test_large_natural_key_is_omitted_without_blocking_the_view(self):
+        huge_key = json.dumps({"sport": "x" * (520 * 1024), "startTs": 5000}, separators=(",", ":"), sort_keys=True)
+        with sqlite3.connect(self.db) as db:
+            db.execute("INSERT INTO records VALUES (?,?,?,?,?,?,?)", (SOURCE, DEVICE, "workout", huge_key, '{"endTs":6000,"source":"manual"}', None, 5000))
+        result = self.api.call_tool("noop_activities", {"sourceId": SOURCE, "deviceId": DEVICE, "startInclusive": 4500, "endExclusive": 7000})
+        self.assertEqual("too_large_for_mcp", result["records"][0]["keyOmitted"]["reason"])
+
+    def test_auth_is_separate_and_constant_shape(self):
+        self.api.authenticate("Bearer " + self.mcp_token)
+        with self.assertRaisesRegex(Exception, "Authorization failed"):
+            self.api.authenticate("Bearer " + TOKEN)
+
+
 class HttpHandlerTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -459,6 +588,24 @@ class HttpHandlerTest(unittest.TestCase):
         self.assertEqual(404, self.request("GET", "/noop-sync/health?full=1")[0])
         self.assertEqual(404, self.request("POST", "/noop-sync?x=1", b"", {"Authorization": "Bearer " + TOKEN})[0])
         self.assertEqual(405, self.request("PUT", "/noop-sync", b"")[0])
+        self.assertEqual(404, self.request("POST", "/mcp", b"")[0])
+
+    def test_optional_mcp_endpoint_requires_its_own_auth_before_body_and_serves_json_rpc(self):
+        mcp_token = "m" * 48
+        self.server.receiver.mcp_read = MCPReadAPI(self.server.receiver, mcp_token)
+        body = json.dumps({"jsonrpc": "2.0", "id": 7, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}}).encode()
+        missing = self.request("POST", "/mcp", b"not-json", {"Content-Type": "application/json"})
+        wrong = self.request("POST", "/mcp", b"not-json", {"Authorization": "Bearer " + TOKEN, "Content-Type": "application/json"})
+        valid = self.request("POST", "/mcp", body, {"Authorization": "Bearer " + mcp_token, "Content-Type": "application/json"})
+        self.assertEqual(401, missing[0])
+        self.assertEqual("authorization_required", json.loads(missing[2])["error"]["data"]["code"])
+        self.assertEqual(403, wrong[0])
+        self.assertEqual(200, valid[0])
+        self.assertEqual("noop-sync-read", json.loads(valid[2])["result"]["serverInfo"]["name"])
+        rejected_origin = self.request("POST", "/mcp", body, {"Authorization": "Bearer " + mcp_token, "Content-Type": "application/json", "Origin": "https://example.invalid"})
+        rejected_version = self.request("POST", "/mcp", body, {"Authorization": "Bearer " + mcp_token, "Content-Type": "application/json", "MCP-Protocol-Version": "2099-01-01"})
+        self.assertEqual(403, rejected_origin[0])
+        self.assertEqual(400, rejected_version[0])
 
     def test_authenticated_capabilities_are_exact_bounded_and_never_expand_registry(self):
         self.server.receiver.supported_streams = frozenset({"dailyMetric", "hrSample"})
