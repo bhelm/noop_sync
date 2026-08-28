@@ -21,6 +21,7 @@ from noop_sync import (
     MCPReadAPI,
     Receiver,
     ReceiverError,
+    load_named_token,
     parse_supported_streams,
 )
 
@@ -429,6 +430,51 @@ class ReceiverTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             Receiver(str(Path(self.tmp.name) / "short.sqlite3"), "x" * 31)
         Receiver(str(Path(self.tmp.name) / "enough.sqlite3"), "x" * 32)
+
+    def test_unwritable_database_parent_names_the_directory_and_the_uid(self):
+        """A bind mount owned by another uid is the common case; a traceback does not name it."""
+        if os.getuid() == 0:
+            self.skipTest("root ignores directory permissions")
+        locked = Path(self.tmp.name) / "locked"
+        locked.mkdir(mode=0o500)
+        try:
+            with self.assertRaises(SystemExit) as caught:
+                Receiver(str(locked / "data.sqlite3"), TOKEN)
+        finally:
+            os.chmod(locked, 0o700)
+        message = str(caught.exception)
+        self.assertIn(str(locked), message)
+        self.assertIn(f"uid {os.getuid()}", message)
+        self.assertNotIn("Traceback", message)
+
+    def test_token_file_failure_distinguishes_missing_from_unreadable(self):
+        """Absent and unreadable are different operator problems and must not read identically."""
+        env = "NOOP_SYNC_TOKEN_FILE_TEST"
+        direct = "NOOP_SYNC_TOKEN_TEST_UNSET"
+        missing = Path(self.tmp.name) / "absent-token"
+        os.environ[env] = str(missing)
+        try:
+            with self.assertRaises(SystemExit) as caught:
+                load_named_token(direct, env)
+            absent_message = str(caught.exception)
+            self.assertIn(str(missing), absent_message)
+
+            if os.getuid() == 0:
+                self.skipTest("root ignores file permissions")
+            unreadable = Path(self.tmp.name) / "unreadable-token"
+            unreadable.write_text("x" * 32)
+            os.chmod(unreadable, 0o000)
+            os.environ[env] = str(unreadable)
+            try:
+                with self.assertRaises(SystemExit) as denied:
+                    load_named_token(direct, env)
+            finally:
+                os.chmod(unreadable, 0o600)
+            denied_message = str(denied.exception)
+            self.assertIn(str(unreadable), denied_message)
+            self.assertNotEqual(absent_message, denied_message)
+        finally:
+            os.environ.pop(env, None)
 
     def test_stream_configuration_is_exact_and_empty_is_valid(self):
         self.assertEqual(frozenset({"hrSample", "journal"}), parse_supported_streams("hrSample,journal"))

@@ -398,6 +398,8 @@ class Receiver:
             # Existing parents may intentionally be shared (for example /tmp or a managed
             # volume mount). Never mutate their permissions; only files owned by us are private.
             pass
+        except PermissionError as exc:
+            raise SystemExit(self._unwritable_parent_message(parent, exc)) from exc
         path = Path(self.db_path)
         if not path.exists():
             try:
@@ -405,8 +407,23 @@ class Receiver:
                 os.close(descriptor)
             except FileExistsError:
                 pass
+            except PermissionError as exc:
+                raise SystemExit(self._unwritable_parent_message(parent, exc)) from exc
         if path.exists():
             os.chmod(path, 0o600)
+
+    @staticmethod
+    def _unwritable_parent_message(parent: Path, exc: OSError) -> str:
+        """Say who needs access to what, rather than raising a traceback at the operator.
+
+        The overwhelmingly common cause is a bind-mounted or NAS-backed data directory owned by a
+        different uid than the one this process runs as, which a stack trace does not name.
+        """
+        return (
+            f"cannot create the database in {parent}: {exc.strerror}. "
+            f"This process runs as uid {os.getuid()}:{os.getgid()}, so that directory must be "
+            f"writable by it - check the ownership of the volume mounted at {parent}."
+        )
 
     def _secure_database_files(self):
         if self.db_path == ":memory:":
@@ -1338,7 +1355,9 @@ def load_named_token(direct_name: str, file_name: str) -> str | None:
         with open(token_file, "rb") as handle:
             raw = handle.read(8194)
     except OSError as exc:
-        raise SystemExit(f"could not read {file_name}") from exc
+        raise SystemExit(
+            f"could not read {file_name} ({token_file}): {exc.strerror}"
+        ) from exc
     if len(raw) > 8193:
         raise SystemExit(f"{file_name} is too large")
     try:
