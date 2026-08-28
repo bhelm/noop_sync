@@ -2,6 +2,12 @@ services:
   noop_sync:
     build:
       context: .
+      args:
+        NOOP_SYNC_UID: ${NOOP_SYNC_UID:-10001}
+        NOOP_SYNC_GID: ${NOOP_SYNC_GID:-10001}
+    # Set at runtime as well as at build time, so a prebuilt image can be matched to an existing
+    # volume's ownership without rebuilding it.
+    user: "${NOOP_SYNC_UID:-10001}:${NOOP_SYNC_GID:-10001}"
     restart: unless-stopped
     mem_limit: ${NOOP_SYNC_MEMORY_LIMIT:-128m}
     pids_limit: ${NOOP_SYNC_PIDS_LIMIT:-32}
