@@ -5,7 +5,9 @@ authenticated NDJSON batches, validates the fixed v1 stream registry, and persis
 It is one-way storage: there is no restore, command, account, or two-way synchronization API.
 
 The runtime has no third-party Python dependencies. The production image uses a digest-pinned Python
-Alpine base, runs as UID/GID 10001, and supports a read-only root filesystem with only `/data` writable.
+Alpine base, runs as UID/GID 10001 by default (configurable, see [Running as a different
+UID/GID](#running-as-a-different-uidgid)), and supports a read-only root filesystem with only `/data`
+writable.
 
 ## API
 
@@ -94,7 +96,7 @@ Create a token file outside version control:
 ```sh
 install -d -m 700 secrets
 python3 -c 'import secrets; print(secrets.token_urlsafe(48))' \
-  | sudo install -o 10001 -g 10001 -m 0400 /dev/stdin secrets/noop_sync_token
+  | sudo install -o "${NOOP_SYNC_UID:-10001}" -g "${NOOP_SYNC_GID:-10001}" -m 0400 /dev/stdin secrets/noop_sync_token
 cp .env.example .env
 docker compose up -d --build
 docker compose ps
@@ -112,7 +114,7 @@ are active.
 For direct Docker use, mount a root-owned/read-only token file and a writable data volume:
 
 ```sh
-docker build -t noop_sync:local .
+docker build -t noop_sync:local .        # add --build-arg NOOP_SYNC_UID=... to change the identity
 docker volume create noop_sync_data
 docker run -d --name noop_sync \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
@@ -123,6 +125,34 @@ docker run -d --name noop_sync \
   -e NOOP_SYNC_TOKEN_FILE=/run/secrets/noop_sync_token \
   noop_sync:local
 ```
+
+## Running as a different UID/GID
+
+The image builds and runs as `10001:10001`. Two variables change both, and nothing else needs editing:
+
+```sh
+NOOP_SYNC_UID=1000
+NOOP_SYNC_GID=1000
+```
+
+Compose passes them to the build as `--build-arg` and sets `user:` on the service, so they apply to a
+freshly built image and to a prebuilt one alike. For plain `docker build`, pass
+`--build-arg NOOP_SYNC_UID=... --build-arg NOOP_SYNC_GID=...`, or override at run time with
+`--user`.
+
+This exists because a data volume frequently already has an owner - a NAS share, a pre-provisioned
+bind mount, a directory another service writes - and chowning it to 10001 is not always available or
+wanted. Two things must be readable/writable by whichever UID you pick:
+
+- the token file (`0400`, owned by that UID)
+- the directory behind `/data`
+
+`/app` is root-owned and world-readable, so the interpreter can always read the script no matter which
+UID runs it, and the running process cannot rewrite its own code.
+
+One constraint: the build creates the account, so pick an ID the Alpine base does not already use.
+Its system accounts occupy the low numbers (`82` is `www-data`, for instance), and `addgroup` fails on
+a collision. Ordinary NAS and service ranges from `1000` upward are free.
 
 ## Configuration
 
@@ -152,8 +182,8 @@ and configure exactly one MCP token source. The read token must be at least 32 c
 differ from the push token. Mount a second secret file in production; do not put either token in the
 image or source tree.
 
-With Docker Compose, create `secrets/noop_sync_mcp_token` with ownership readable by container UID
-10001 and mode `0400`, then enable the optional override explicitly:
+With Docker Compose, create `secrets/noop_sync_mcp_token` with ownership readable by the container's
+UID (10001 unless changed) and mode `0400`, then enable the optional override explicitly:
 
 ```sh
 docker compose -f compose.yaml -f compose.mcp.yaml up -d --build
